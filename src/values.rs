@@ -706,7 +706,7 @@ impl<C: Context> Values<C> {
             if pending.is_impossible() {
                 break;
             }
-            let plan = scope.context.case_comparison(subject, values, position)?;
+            let plan = Context::case_comparison(&mut *scope.context, subject, values, position)?;
             let evaluation = evaluate_comparison(
                 &tested,
                 value,
@@ -754,7 +754,7 @@ impl<C: Context> Values<C> {
             if falsity.is_impossible() && null.is_impossible() {
                 break;
             }
-            let plan = scope.context.case_comparison(subject, values, position)?;
+            let plan = Context::case_comparison(&mut *scope.context, subject, values, position)?;
             let mut restrict = |inputs: &State<C::Reference, C::Type>, outcomes| {
                 if inputs.is_impossible() {
                     return Ok(State::impossible());
