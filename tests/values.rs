@@ -1473,3 +1473,16 @@ fn a_simple_case_value_list_keeps_null_separate_from_false() {
         );
     }
 }
+
+#[test]
+fn an_aliased_case_value_keeps_both_paths_reachable() {
+    let block = embedded_sql(
+        "BEGIN CASE 1 WHEN 1 AS label THEN RETURN 'match'; ELSE RETURN 'other'; END CASE; END",
+    )
+    .unwrap();
+    let NodeKind::Case(statement) = &block.statements[0].kind else { panic!("a CASE") };
+    let analysis = analysis(&block, &[], Untyped);
+    assert!(analysis.reached(Sql::Expression(returned(&statement.branches[0].statements[0]))));
+    let otherwise = statement.otherwise.as_ref().unwrap();
+    assert!(analysis.reached(Sql::Expression(returned(&otherwise[0]))));
+}

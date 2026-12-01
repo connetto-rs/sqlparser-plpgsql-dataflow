@@ -1479,17 +1479,14 @@ fn selected(select: &Select, output: Output) -> Option<&Expr> {
 /// The original expressions in a simple `CASE` value list.
 fn case_values(values: &Query) -> Option<impl Iterator<Item = &Expr>> {
     let SetExpr::Select(select) = &*values.body else { return None };
-    if !select.from.is_empty()
-        || select.selection.is_some()
-        || select.projection.is_empty()
-        || !select.projection.iter().all(|item| matches!(item, SelectItem::UnnamedExpr(_)))
-    {
+    if !select.from.is_empty() || select.selection.is_some() || select.projection.is_empty() {
         return None;
     }
-    Some(select.projection.iter().filter_map(|item| {
+    let expressions = select.projection.iter().filter_map(|item| {
         match item {
             SelectItem::UnnamedExpr(value) => Some(value),
             _ => None,
         }
-    }))
+    });
+    (expressions.clone().count() == select.projection.len()).then_some(expressions)
 }
