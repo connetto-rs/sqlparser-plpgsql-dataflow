@@ -8,20 +8,20 @@
 //! [`Analysis::truth_under`] then evaluates an expression under the
 //! guarantees reaching a statement or expression.
 
-use alloc::{borrow::Cow, boxed::Box, collections::BTreeMap, string::String, vec, vec::Vec};
+use alloc::{borrow::Cow, collections::BTreeMap, string::String, vec, vec::Vec};
 use core::ops::ControlFlow;
 
 use sqlparser::{
     ast::{
-        BinaryOperator, DataType, ExactNumberInfo, Expr, Function, GroupByExpr, ObjectName, Query,
-        Select, SelectItem, SetExpr, Statement, Value, ValueWithSpan, visit_expressions,
+        DataType, ExactNumberInfo, Expr, Function, GroupByExpr, ObjectName, Query, Select,
+        SelectItem, SetExpr, Statement, Value, ValueWithSpan, visit_expressions,
     },
     dialect::PostgreSqlDialect,
 };
 use sqlparser_expr_eval::{
-    self as eval, Callee, CalleeKind, Evaluation, Guarantees, Interval, OtherType, Outcomes,
-    PostgreSqlOptions, QueryEvaluation, Resolved, ScalarType, Subject, TextRules, Unlisted,
-    evaluate, implied, sql_values::postgres as pg,
+    self as eval, Callee, CalleeKind, Evaluation, Guarantees, Interval, Outcomes,
+    PostgreSqlOptions, QueryEvaluation, Resolved, ScalarType, Subject, TextRules, Type, Unlisted,
+    evaluate, evaluate_comparison, implied, implied_comparison, sql_values::postgres as pg,
 };
 use sqlparser_plpgsql::{
     embedded::{
@@ -56,11 +56,11 @@ pub enum Reference<R> {
 }
 
 /// What the walk carries, the guarantees each variable satisfies.
-pub type State<R> = Guarantees<Reference<R>>;
+pub type State<R, Handle = core::convert::Infallible> = Guarantees<Reference<R>, Handle>;
 
 /// A state narrowed to where a `SELECT` returns its row, and whether it may
 /// return none.
-type Filtered<'state, R> = (Cow<'state, State<R>>, bool);
+type Filtered<'state, R, Handle> = (Cow<'state, State<R, Handle>>, bool);
 
 /// What only the catalog tells the [`Values`] domain, besides what
 /// [`sqlparser_expr_eval::Context`] answers for calls, subqueries, types and
@@ -88,9 +88,13 @@ pub trait Context: eval::Context {
     /// # Errors
     ///
     /// Returns the context's error when it cannot tell.
-    fn variable(&mut self, variable: &Name, fields: &[String]) -> Result<Evaluation, Self::Error> {
+    fn variable(
+        &mut self,
+        variable: &Name,
+        fields: &[String],
+    ) -> Result<Evaluation<Self::Type>, Self::Error> {
         let _ = variable;
-        Ok(Evaluation::unknown(ScalarType::Unknown).with_error(!fields.is_empty()))
+        Ok(Evaluation::unknown(None).with_error(!fields.is_empty()))
     }
 
     /// What a parameter, `$0` or trigger variable, or its field at `fields`,
@@ -103,7 +107,7 @@ pub trait Context: eval::Context {
         &mut self,
         variable: &Name,
         fields: &[String],
-    ) -> Result<Option<Evaluation>, Self::Error> {
+    ) -> Result<Option<Evaluation<Self::Type>>, Self::Error> {
         let _ = (variable, fields);
         Ok(None)
     }
@@ -123,10 +127,34 @@ pub trait Context: eval::Context {
         &mut self,
         variable: &Name,
         fields: &[String],
-        value: &Evaluation,
+        value: &Evaluation<Self::Type>,
     ) -> Result<bool, Self::Error> {
         let _ = (variable, fields, value);
         Ok(false)
+    }
+
+    /// The comparison between `subject` and the zero-based `position` in a
+    /// `WHEN` query's projection.
+    ///
+    /// `None` leaves catalog-backed comparisons unknown, while a context
+    /// without a catalog uses built-in equality.
+    ///
+    /// # Errors
+    ///
+    /// Returns the context's error when the comparison cannot be resolved.
+    #[expect(
+        clippy::type_complexity,
+        reason = "comparison plans carry distinct catalog handle kinds"
+    )]
+    fn case_comparison(
+        &mut self,
+        subject: &Query,
+        values: &Query,
+        position: usize,
+    ) -> Result<Option<eval::OperatorCoercions<Self::Operator, Self::Cast, Self::Type>>, Self::Error>
+    {
+        let _ = (subject, values, position);
+        Ok(None)
     }
 }
 
@@ -161,13 +189,13 @@ pub struct Values<C: Context> {
     /// their field paths.
     entries: BTreeMap<(usize, Vec<String>), Name>,
     /// What each variable and field may hold by its type alone.
-    bases: BTreeMap<(usize, Vec<String>), Evaluation>,
+    bases: BTreeMap<(usize, Vec<String>), Evaluation<C::Type>>,
     options: PostgreSqlOptions,
 }
 
 /// The walk over one body with the [`Values`] domain, and what it left.
 pub struct Analysis<'body, C: Context> {
-    flow: Flow<'body, State<C::Reference>>,
+    flow: Flow<'body, State<C::Reference, C::Type>>,
     values: Values<C>,
 }
 
@@ -220,7 +248,7 @@ impl<'body, C: Context> Analysis<'body, C> {
         &mut self,
         sql: Sql<'body>,
         expression: &Expr,
-    ) -> Result<Option<Evaluation>, C::Error> {
+    ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
         let Some(state) = self.flow.at(sql).filter(|state| !state.is_impossible()) else {
             return Ok(None);
         };
@@ -239,7 +267,10 @@ impl<'body, C: Context> Analysis<'body, C> {
     ///
     /// Returns the context's error when a reference, a call or a subquery
     /// fails to resolve.
-    pub fn condition(&mut self, condition: &'body Query) -> Result<Option<Evaluation>, C::Error> {
+    pub fn condition(
+        &mut self,
+        condition: &'body Query,
+    ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
         let Some(state) =
             self.flow.at(Sql::Expression(condition)).filter(|state| !state.is_impossible())
         else {
@@ -368,8 +399,8 @@ impl<C: Context> Values<C> {
         &mut self,
         sites: [Option<Sql<'_>>; 2],
         expression: &Expr,
-        state: &State<C::Reference>,
-    ) -> Result<Evaluation, C::Error> {
+        state: &State<C::Reference, C::Type>,
+    ) -> Result<Evaluation<C::Type>, C::Error> {
         let (mut scope, options) = self.scope(sites);
         evaluate(expression, &PostgreSqlDialect {}, options, &mut scope, state)
     }
@@ -379,8 +410,8 @@ impl<C: Context> Values<C> {
     fn evaluate_query(
         &mut self,
         query: &Query,
-        state: &State<C::Reference>,
-    ) -> Result<Evaluation, C::Error> {
+        state: &State<C::Reference, C::Type>,
+    ) -> Result<Evaluation<C::Type>, C::Error> {
         self.evaluate_at([Some(Sql::Expression(query)), None], &embedded::expression(query), state)
     }
 
@@ -389,7 +420,7 @@ impl<C: Context> Values<C> {
     fn may_raise_query(
         &mut self,
         query: &Query,
-        state: &State<C::Reference>,
+        state: &State<C::Reference, C::Type>,
     ) -> Result<bool, C::Error> {
         Ok(self.evaluate_query(query, state)?.may_raise())
     }
@@ -403,10 +434,10 @@ impl<C: Context> Values<C> {
     fn condition(
         &mut self,
         query: &Query,
-        state: &State<C::Reference>,
-    ) -> Result<(Evaluation, bool), C::Error> {
+        state: &State<C::Reference, C::Type>,
+    ) -> Result<(Evaluation<C::Type>, bool), C::Error> {
         let value = self.evaluate_query(query, state)?;
-        if *value.ty() == ScalarType::Boolean {
+        if value.scalar(&self.context) == ScalarType::Boolean {
             return Ok((value, true));
         }
         let values = if value.values().is_empty() {
@@ -415,7 +446,15 @@ impl<C: Context> Values<C> {
             eval::Values::Unlisted(Unlisted::any())
         };
         let error = value.may_raise() || !value.values().is_empty();
-        Ok((Evaluation::new(ScalarType::Boolean, value.may_be_null(), error, values), false))
+        Ok((
+            Evaluation::new(
+                Type::Builtin(pg::BuiltinType::Boolean),
+                value.may_be_null(),
+                error,
+                values,
+            ),
+            false,
+        ))
     }
 
     /// Whether evaluating the condition `query` selects may raise under
@@ -423,7 +462,7 @@ impl<C: Context> Values<C> {
     fn may_raise_condition(
         &mut self,
         query: &Query,
-        state: &State<C::Reference>,
+        state: &State<C::Reference, C::Type>,
     ) -> Result<bool, C::Error> {
         Ok(self.condition(query, state)?.0.may_raise())
     }
@@ -437,7 +476,7 @@ impl<C: Context> Values<C> {
     }
 
     /// What `name`, or its field at `fields`, may hold by its type alone.
-    fn base(&mut self, name: &Name, fields: &[String]) -> Result<Evaluation, C::Error> {
+    fn base(&mut self, name: &Name, fields: &[String]) -> Result<Evaluation<C::Type>, C::Error> {
         base(&mut self.context, &mut self.bases, name, fields)
     }
 
@@ -446,10 +485,10 @@ impl<C: Context> Values<C> {
     /// declared `NOT NULL`, may refuse it.
     fn assign(
         &mut self,
-        value: &Evaluation,
+        value: &Evaluation<C::Type>,
         name: &Name,
         fields: &[String],
-    ) -> Result<(Evaluation, bool), C::Error> {
+    ) -> Result<(Evaluation<C::Type>, bool), C::Error> {
         let base = self.base(name, fields)?;
         let declared = if fields.is_empty() { declared_variable(name) } else { None };
         // PostgreSQL drops the length and precision written for a
@@ -458,21 +497,23 @@ impl<C: Context> Values<C> {
             (NameKind::Parameter { .. }, _) => fields.is_empty(),
             (_, Some(variable)) => {
                 match &variable.data_type {
-                    DeclaredType::Data(data_type) => modifier_free(data_type, base.ty()),
+                    DeclaredType::Data(data_type) => {
+                        modifier_free(data_type, base.ty(), &self.context)
+                    }
                     DeclaredType::ColumnType { .. } | DeclaredType::RowType { .. } => false,
                 }
             }
             (_, None) => false,
         };
         let not_null = declared.is_some_and(|variable| variable.not_null);
-        Ok(assigned(value, &base, unmodified, not_null))
+        Ok(assigned(value, &base, unmodified, not_null, &self.context))
     }
 
     /// Whether assigning `value` to the variable `name`, or its field at
     /// `fields`, may raise, its type or the domain typing it refusing it.
     fn may_raise_assignment(
         &mut self,
-        value: &Evaluation,
+        value: &Evaluation<C::Type>,
         name: &Name,
         fields: &[String],
     ) -> Result<bool, C::Error> {
@@ -489,9 +530,9 @@ impl<C: Context> Values<C> {
         &mut self,
         write: &Write<'_>,
         fields: &[String],
-        inputs: &State<C::Reference>,
-    ) -> Result<Option<Evaluation>, C::Error> {
-        let ty = self.base(&write.variable, fields)?.ty().clone();
+        inputs: &State<C::Reference, C::Type>,
+    ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
+        let ty = self.base(&write.variable, fields)?.ty().cloned();
         let value = match &write.source {
             Source::Null
             | Source::PortalReleased
@@ -527,7 +568,7 @@ impl<C: Context> Values<C> {
             Source::LoopIndex { lower, upper, .. } => {
                 let lower = self.evaluate_query(lower, inputs)?;
                 let upper = self.evaluate_query(upper, inputs)?;
-                return Ok(Some(loop_index(&lower, &upper)));
+                return Ok(Some(loop_index(&lower, &upper, &self.context)));
             }
             Source::Found(found) => {
                 let mut outcomes = Outcomes::TRUE.union(Outcomes::FALSE);
@@ -619,8 +660,8 @@ impl<C: Context> Values<C> {
         &mut self,
         site: Option<Sql<'_>>,
         select: &Select,
-        inputs: &'state State<C::Reference>,
-    ) -> Result<Filtered<'state, C::Reference>, C::Error> {
+        inputs: &'state State<C::Reference, C::Type>,
+    ) -> Result<Filtered<'state, C::Reference, C::Type>, C::Error> {
         let Some(filter) = &select.selection else { return Ok((Cow::Borrowed(inputs), false)) };
         let (mut scope, options) = self.scope([site, None]);
         let dialect = PostgreSqlDialect {};
@@ -634,22 +675,11 @@ impl<C: Context> Values<C> {
     fn may_raise_case(
         &mut self,
         case: &Case,
-        state: &State<C::Reference>,
+        state: &State<C::Reference, C::Type>,
     ) -> Result<bool, C::Error> {
         for branch in &case.branches {
             let raises = match &case.subject {
-                Some(subject) => {
-                    match matched(subject, &branch.condition) {
-                        Some(test) => {
-                            let sites = [
-                                Some(Sql::Expression(subject)),
-                                Some(Sql::Expression(&branch.condition)),
-                            ];
-                            self.evaluate_at(sites, &test, state)?.may_raise()
-                        }
-                        None => true,
-                    }
-                }
+                Some(subject) => self.may_raise_match(subject, &branch.condition, state)?,
                 None => self.may_raise_condition(&branch.condition, state)?,
             };
             if raises {
@@ -659,13 +689,117 @@ impl<C: Context> Values<C> {
         Ok(false)
     }
 
+    /// Whether a simple `CASE` comparison may raise before any value matches.
+    fn may_raise_match(
+        &mut self,
+        subject: &Query,
+        values: &Query,
+        state: &State<C::Reference, C::Type>,
+    ) -> Result<bool, C::Error> {
+        let Some(expressions) = case_values(values) else { return Ok(true) };
+        let tested = embedded::expression(subject);
+        let (mut scope, options) =
+            self.scope([Some(Sql::Expression(subject)), Some(Sql::Expression(values))]);
+        let dialect = PostgreSqlDialect {};
+        let mut pending = Cow::Borrowed(state);
+        for (position, value) in expressions.enumerate() {
+            if pending.is_impossible() {
+                break;
+            }
+            let plan = Context::case_comparison(&mut *scope.context, subject, values, position)?;
+            let evaluation = evaluate_comparison(
+                &tested,
+                value,
+                plan.as_ref(),
+                &dialect,
+                options,
+                &mut scope,
+                &pending,
+            )?;
+            if evaluation.may_raise() {
+                return Ok(true);
+            }
+            let remaining = implied_comparison(
+                &tested,
+                value,
+                plan.as_ref(),
+                Outcomes::NOT_TRUE,
+                &dialect,
+                options,
+                &mut scope,
+                &pending,
+            )?;
+            pending = Cow::Owned(pending.meet(&remaining));
+        }
+        Ok(false)
+    }
+
+    /// Narrows the paths through a simple `CASE` value list.
+    fn assume_match(
+        &mut self,
+        subject: &Query,
+        values: &Query,
+        outcomes: Outcomes,
+        state: State<C::Reference, C::Type>,
+    ) -> Result<State<C::Reference, C::Type>, C::Error> {
+        let Some(expressions) = case_values(values) else { return Ok(state) };
+        let tested = embedded::expression(subject);
+        let (mut scope, options) =
+            self.scope([Some(Sql::Expression(subject)), Some(Sql::Expression(values))]);
+        let dialect = PostgreSqlDialect {};
+        let mut truth = State::impossible();
+        let mut falsity = state;
+        let mut null = State::impossible();
+        for (position, value) in expressions.enumerate() {
+            if falsity.is_impossible() && null.is_impossible() {
+                break;
+            }
+            let plan = Context::case_comparison(&mut *scope.context, subject, values, position)?;
+            let mut restrict = |inputs: &State<C::Reference, C::Type>, outcomes| {
+                if inputs.is_impossible() {
+                    return Ok(State::impossible());
+                }
+                implied_comparison(
+                    &tested,
+                    value,
+                    plan.as_ref(),
+                    outcomes,
+                    &dialect,
+                    options,
+                    &mut scope,
+                    inputs,
+                )
+                .map(|implied| inputs.meet(&implied))
+            };
+            if outcomes.truth {
+                truth = truth
+                    .join(&restrict(&falsity, Outcomes::TRUE)?)
+                    .join(&restrict(&null, Outcomes::TRUE)?);
+            }
+            let next_null =
+                restrict(&falsity, Outcomes::NULL)?.join(&restrict(&null, Outcomes::NOT_TRUE)?);
+            falsity = restrict(&falsity, Outcomes::FALSE)?;
+            null = next_null;
+        }
+        let mut narrowed = truth;
+        if outcomes.falsity {
+            narrowed = narrowed.join(&falsity);
+        }
+        if outcomes.null {
+            narrowed = narrowed.join(&null);
+        }
+        narrowed
+            .retain(|subject| matches!(subject, Subject::Reference(Reference::Variable { .. })));
+        Ok(narrowed)
+    }
+
     /// Whether `declaration` may raise as its block starts under `state`.
     /// PL/pgSQL assigns a variable declared without a default a `NULL` of
     /// unknown type.
     fn may_raise_declaration(
         &mut self,
         declaration: &Declaration,
-        state: &State<C::Reference>,
+        state: &State<C::Reference, C::Type>,
     ) -> Result<bool, C::Error> {
         let DeclarationKind::Variable(variable) = &declaration.kind else {
             return Ok(false);
@@ -675,14 +809,14 @@ impl<C: Context> Values<C> {
         };
         let value = match &variable.default {
             Some(default) => self.evaluate_query(default, state)?,
-            None => Evaluation::null(ScalarType::Unknown),
+            None => Evaluation::null(None),
         };
         self.may_raise_assignment(&value, &name, &[])
     }
 }
 
 impl<'body, C: Context> Domain<'body> for Values<C> {
-    type State = State<C::Reference>;
+    type State = State<C::Reference, C::Type>;
     type Error = C::Error;
 
     fn entry(&mut self) -> Result<Self::State, C::Error> {
@@ -778,15 +912,8 @@ impl<'body, C: Context> Domain<'body> for Values<C> {
                 ([Some(Sql::Expression(condition)), None], embedded::expression(condition))
             }
             Test::Match { subject, values } => {
-                match matched(subject, values) {
-                    Some(test) => {
-                        (
-                            [Some(Sql::Expression(subject)), Some(Sql::Expression(values))],
-                            Cow::Owned(test),
-                        )
-                    }
-                    None => return Ok(Some(state)),
-                }
+                let narrowed = self.assume_match(subject, values, outcomes, state)?;
+                return Ok((!narrowed.is_impossible()).then_some(narrowed));
             }
         };
         let (mut scope, options) = self.scope(sites);
@@ -870,17 +997,22 @@ impl<'body, C: Context> Domain<'body> for Values<C> {
 struct Scope<'run, C: Context> {
     context: &'run mut C,
     names: [Option<&'run Names>; 2],
-    bases: &'run mut BTreeMap<(usize, Vec<String>), Evaluation>,
+    bases: &'run mut BTreeMap<(usize, Vec<String>), Evaluation<C::Type>>,
 }
 
 impl<C: Context> eval::Context for Scope<'_, C> {
     type Reference = Reference<C::Reference>;
     type Error = C::Error;
+    type Type = C::Type;
+    type Operator = C::Operator;
+    type Function = C::Function;
+    type Cast = C::Cast;
+    type OperatorFamily = C::OperatorFamily;
 
     fn reference(
         &mut self,
         expression: &Expr,
-    ) -> Result<Option<Resolved<Self::Reference>>, C::Error> {
+    ) -> Result<Option<Resolved<Self::Reference, C::Type>>, C::Error> {
         if let Some(parts) = parts(expression)
             && let Some(Resolution { name, fields }) =
                 self.names.iter().flatten().find_map(|names| names.get(&parts))
@@ -897,21 +1029,21 @@ impl<C: Context> eval::Context for Scope<'_, C> {
         }))
     }
 
-    fn callees(&mut self, call: &Function) -> Result<Vec<Callee>, C::Error> {
+    fn callees(&mut self, call: &Function) -> Result<Vec<Callee<C::Type>>, C::Error> {
         self.context.callees(call)
     }
 
     fn evaluate_body(
         &mut self,
-        callee: &Callee,
-        arguments: &[Evaluation],
-    ) -> Result<Option<Evaluation>, C::Error> {
+        callee: &Callee<C::Type>,
+        arguments: &[Evaluation<C::Type>],
+    ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
         self.context.evaluate_body(callee, arguments)
     }
 
     /// The user's context answers only an expression reading no name a
     /// variable of the body answers, since it knows no variable.
-    fn expression(&mut self, expression: &Expr) -> Result<Option<Evaluation>, C::Error> {
+    fn expression(&mut self, expression: &Expr) -> Result<Option<Evaluation<C::Type>>, C::Error> {
         let names = self.names;
         let reads_variable = visit_expressions(expression, |inner| {
             match parts(inner) {
@@ -930,25 +1062,151 @@ impl<C: Context> eval::Context for Scope<'_, C> {
     fn query(
         &mut self,
         query: &Query,
-        guarantees: &Guarantees<Self::Reference>,
-    ) -> Result<QueryEvaluation, C::Error> {
+        guarantees: &Guarantees<Self::Reference, C::Type>,
+    ) -> Result<QueryEvaluation<C::Type>, C::Error> {
         self.context.query(query, &outer(guarantees))
     }
 
-    fn data_type(&self, data_type: &DataType) -> ScalarType {
+    fn data_type(&self, data_type: &DataType) -> Option<Type<C::Type>> {
         self.context.data_type(data_type)
     }
 
-    fn cast_checks(&mut self, data_type: &DataType) -> Result<bool, C::Error> {
-        self.context.cast_checks(data_type)
+    fn cast_checks(&mut self, handle: &C::Type) -> Result<bool, C::Error> {
+        self.context.cast_checks(handle)
     }
 
     fn checked_cast(
         &mut self,
-        data_type: &DataType,
-        converted: Evaluation,
-    ) -> Result<Evaluation, C::Error> {
-        self.context.checked_cast(data_type, converted)
+        handle: &C::Type,
+        converted: Evaluation<C::Type>,
+    ) -> Result<Evaluation<C::Type>, C::Error> {
+        self.context.checked_cast(handle, converted)
+    }
+
+    fn has_catalog(&self) -> bool {
+        self.context.has_catalog()
+    }
+
+    fn operator(
+        &mut self,
+        handle: &Self::Operator,
+    ) -> Result<
+        Option<
+            eval::OperatorDescription<
+                Self::Operator,
+                Self::Function,
+                Self::OperatorFamily,
+                Self::Type,
+            >,
+        >,
+        Self::Error,
+    > {
+        self.context.operator(handle)
+    }
+
+    fn function(
+        &mut self,
+        handle: &Self::Function,
+    ) -> Result<Option<Callee<Self::Type>>, Self::Error> {
+        self.context.function(handle)
+    }
+
+    fn cast(
+        &mut self,
+        handle: &Self::Cast,
+        typmod: Option<i32>,
+    ) -> Result<Option<eval::CastDescription<Self::Function>>, Self::Error> {
+        self.context.cast(handle, typmod)
+    }
+
+    fn explicit_cast(
+        &mut self,
+        cast: &Expr,
+        source: &Type<Self::Type>,
+    ) -> Result<Option<eval::Coercion<Self::Cast, Self::Type>>, Self::Error> {
+        self.context.explicit_cast(cast, source)
+    }
+
+    fn operator_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<eval::OperatorCoercions<Self::Operator, Self::Cast, Self::Type>>, Self::Error>
+    {
+        self.context.operator_coercions(expression)
+    }
+
+    fn call_resolution(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<eval::CallResolution<Self::Function, Self::Cast, Self::Type>>, Self::Error>
+    {
+        self.context.call_resolution(expression)
+    }
+
+    fn membership_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<
+        Option<eval::MembershipCoercions<Self::Operator, Self::Cast, Self::Type>>,
+        Self::Error,
+    > {
+        self.context.membership_coercions(expression)
+    }
+
+    fn quantified_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<
+        Option<eval::QuantifiedCoercions<Self::Operator, Self::Cast, Self::Type>>,
+        Self::Error,
+    > {
+        self.context.quantified_coercions(expression)
+    }
+
+    fn range_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<eval::RangeCoercions<Self::Operator, Self::Cast, Self::Type>>, Self::Error>
+    {
+        self.context.range_coercions(expression)
+    }
+
+    fn pattern_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<
+        Option<eval::PatternCoercions<Self::Operator, Self::Function, Self::Cast, Self::Type>>,
+        Self::Error,
+    > {
+        self.context.pattern_coercions(expression)
+    }
+
+    fn common_type(
+        &mut self,
+        kind: eval::CommonTypeKind,
+        inputs: &[&Expr],
+    ) -> Result<Option<eval::CommonType<Self::Cast, Self::Type>>, Self::Error> {
+        self.context.common_type(kind, inputs)
+    }
+
+    fn enum_labels(&self, handle: &Self::Type) -> Option<&[String]> {
+        self.context.enum_labels(handle)
+    }
+
+    fn domain_base(&self, handle: &Self::Type) -> Option<Type<Self::Type>> {
+        self.context.domain_base(handle)
+    }
+
+    fn composite_fields(&self, handle: &Self::Type) -> Option<&[(String, Type<Self::Type>)]> {
+        self.context.composite_fields(handle)
+    }
+
+    fn array_element(&self, handle: &Self::Type) -> Option<Type<Self::Type>> {
+        self.context.array_element(handle)
+    }
+
+    fn array_type(&self, element: &Type<Self::Type>) -> Option<Type<Self::Type>> {
+        self.context.array_type(element)
     }
 
     fn collation(&mut self, name: &ObjectName) -> Result<TextRules, C::Error> {
@@ -967,7 +1225,9 @@ impl<C: Context> eval::Context for Scope<'_, C> {
 
 /// The guarantees of `state` about what the context resolves, the only
 /// subjects the context knows.
-fn outer<R: Clone + Ord>(state: &Guarantees<Reference<R>>) -> Guarantees<R> {
+fn outer<R: Clone + Ord, Handle: Clone + Ord + core::fmt::Debug>(
+    state: &Guarantees<Reference<R>, Handle>,
+) -> Guarantees<R, Handle> {
     let mut guarantees = Guarantees::new();
     for (reference, evaluation) in state.references() {
         if let Reference::Outer(reference) = reference {
@@ -1014,38 +1274,40 @@ fn declared_variable(name: &Name) -> Option<&embedded::Variable> {
 /// of `context` once.
 fn base<C: Context>(
     context: &mut C,
-    bases: &mut BTreeMap<(usize, Vec<String>), Evaluation>,
+    bases: &mut BTreeMap<(usize, Vec<String>), Evaluation<C::Type>>,
     name: &Name,
     fields: &[String],
-) -> Result<Evaluation, C::Error> {
+) -> Result<Evaluation<C::Type>, C::Error> {
     let key = (name.id(), fields.to_vec());
     if let Some(known) = bases.get(&key) {
         return Ok(known.clone());
     }
-    let own = |ty: ScalarType| Some(Evaluation::unknown(ty).with_error(false));
+    let own = |ty: Option<Type<C::Type>>| Some(Evaluation::unknown(ty).with_error(false));
     let evaluation = match (name.kind(), fields) {
-        (NameKind::Found, []) => own(ScalarType::Boolean),
-        (NameKind::LoopIndex { .. }, []) => own(ScalarType::Integer(pg::IntegerType::Integer)),
-        (NameKind::SqlState | NameKind::SqlErrm, []) => own(ScalarType::Text(TextRules::DEFAULT)),
+        (NameKind::Found, []) => own(Some(Type::Builtin(pg::BuiltinType::Boolean))),
+        (NameKind::LoopIndex { .. }, []) => own(Some(Type::Builtin(pg::BuiltinType::Integer))),
+        (NameKind::SqlState | NameKind::SqlErrm, []) => {
+            own(Some(Type::Builtin(pg::BuiltinType::Text)))
+        }
         (NameKind::Declared { declaration, .. }, []) => {
             match &declaration.kind {
                 DeclarationKind::Variable(variable) => {
                     match &variable.data_type {
                         DeclaredType::Data(data_type) => {
-                            let mut ty = context.data_type(data_type);
-                            if let (ScalarType::Text(_), Some(collation)) =
-                                (&ty, &variable.collation)
+                            let ty = context.data_type(data_type);
+                            let mut evaluation = Evaluation::unknown(ty).with_error(false);
+                            if matches!(evaluation.scalar(context), ScalarType::Text(_))
+                                && let Some(collation) = &variable.collation
                             {
-                                ty = ScalarType::Text(context.collation(collation)?);
+                                evaluation =
+                                    evaluation.with_collation(context.collation(collation)?);
                             }
-                            own(ty).map(|evaluation| evaluation.with_null(!variable.not_null))
+                            Some(evaluation.with_null(!variable.not_null))
                         }
                         DeclaredType::ColumnType { .. } | DeclaredType::RowType { .. } => None,
                     }
                 }
-                DeclarationKind::Cursor(_) => {
-                    own(ScalarType::Other(Some(OtherType::catalog("refcursor"))))
-                }
+                DeclarationKind::Cursor(_) => own(Some(Type::Builtin(pg::BuiltinType::Refcursor))),
                 DeclarationKind::Alias(_) => None,
             }
         }
@@ -1055,21 +1317,21 @@ fn base<C: Context>(
         Some(evaluation) => evaluation,
         None => context.variable(name, fields)?,
     };
-    let evaluation = within_type(evaluation);
+    let evaluation = within_type(evaluation, context);
     bases.insert(key, evaluation.clone());
     Ok(evaluation)
 }
 
 /// `evaluation` narrowed to the range its integer type admits.
-fn within_type(evaluation: Evaluation) -> Evaluation {
-    let Some((low, high)) = evaluation.ty().integer_bounds() else {
+fn within_type<C: Context>(evaluation: Evaluation<C::Type>, context: &C) -> Evaluation<C::Type> {
+    let Some((low, high)) = evaluation.scalar(context).integer_bounds() else {
         return evaluation;
     };
     let mut range = Unlisted::any();
     range.numbers =
         Interval::point(pg::PgNumeric::from(low)).hull(&Interval::point(pg::PgNumeric::from(high)));
     let bounds =
-        Evaluation::new(evaluation.ty().clone(), true, false, eval::Values::Unlisted(range));
+        Evaluation::new(evaluation.ty().cloned(), true, false, eval::Values::Unlisted(range));
     evaluation.meet(&bounds)
 }
 
@@ -1077,23 +1339,25 @@ fn within_type(evaluation: Evaluation) -> Evaluation {
 /// `value`, and whether the assignment may raise. `unmodified` tells
 /// whether the target's type carries no length or precision, and
 /// `not_null` whether its declaration forbids a null.
-fn assigned(
-    value: &Evaluation,
-    base: &Evaluation,
+fn assigned<C: Context>(
+    value: &Evaluation<C::Type>,
+    base: &Evaluation<C::Type>,
     unmodified: bool,
     not_null: bool,
-) -> (Evaluation, bool) {
+    context: &C,
+) -> (Evaluation<C::Type>, bool) {
     let target = base.ty();
     let (converted, mut raises) = if value.values().is_empty() {
         // A null, or no value at all, reads the same in any type.
-        (value.clone().with_type(target.clone()), false)
-    } else if keeps(value.ty(), target, unmodified) {
+        (value.clone().with_type(target.cloned()), false)
+    } else if keeps(value, base, unmodified, context) {
         let range = value.number_range();
-        let narrowed = within_type(value.clone().with_type(target.clone()));
-        let overflows = target.integer_bounds().is_some() && narrowed.number_range() != range;
+        let narrowed = within_type(value.clone().with_type(target.cloned()), context);
+        let overflows =
+            base.scalar(context).integer_bounds().is_some() && narrowed.number_range() != range;
         (narrowed, overflows)
     } else {
-        (Evaluation::unknown(target.clone()).with_null(value.may_be_null()), true)
+        (Evaluation::unknown(target.cloned()).with_null(value.may_be_null()), true)
     };
     raises |= value.may_raise() || (not_null && value.may_be_null());
     (converted.with_error(false).meet(base), raises)
@@ -1103,16 +1367,21 @@ fn assigned(
 /// keeps every value the target's range admits. `unmodified` tells whether
 /// the target's type carries no length, precision or scale, any of which
 /// may round, pad or refuse a value, as `numeric(3, -1)` rounds 15 to 20.
-fn keeps(source: &ScalarType, target: &ScalarType, unmodified: bool) -> bool {
-    match (source, target) {
+fn keeps<C: Context>(
+    source: &Evaluation<C::Type>,
+    target: &Evaluation<C::Type>,
+    unmodified: bool,
+    context: &C,
+) -> bool {
+    match (source.scalar(context), target.scalar(context)) {
         (ScalarType::Integer(_), ScalarType::Integer(_))
         | (ScalarType::Boolean, ScalarType::Boolean)
         | (ScalarType::Date, ScalarType::Date) => true,
         (ScalarType::Integer(_) | ScalarType::Numeric, ScalarType::Numeric)
         | (ScalarType::Text(_) | ScalarType::UnknownLiteral, ScalarType::Text(_)) => unmodified,
-        (ScalarType::Enum(left), ScalarType::Enum(right)) => left == right,
-        (ScalarType::Other(Some(left)), ScalarType::Other(Some(right))) => {
-            left == right && unmodified
+        (ScalarType::Enum, ScalarType::Enum) => source.ty().is_some() && source.ty() == target.ty(),
+        (ScalarType::Other, ScalarType::Other) => {
+            source.ty().is_some() && source.ty() == target.ty() && unmodified
         }
         _ => false,
     }
@@ -1124,7 +1393,11 @@ fn keeps(source: &ScalarType, target: &ScalarType, unmodified: bool) -> bool {
 /// custom name counts only where the context types it as an unmodelled type
 /// it names, since it may spell a domain whose base type, carrying a length,
 /// the context reads it as.
-fn modifier_free(data_type: &DataType, scalar: &ScalarType) -> bool {
+fn modifier_free<C: Context>(
+    data_type: &DataType,
+    scalar: Option<&Type<C::Type>>,
+    context: &C,
+) -> bool {
     match data_type {
         DataType::Text
         | DataType::Varchar(None)
@@ -1145,7 +1418,7 @@ fn modifier_free(data_type: &DataType, scalar: &ScalarType) -> bool {
         | DataType::BitVarying(None)
         | DataType::VarBit(None) => true,
         DataType::Custom(_, modifiers) => {
-            modifiers.is_empty() && matches!(scalar, ScalarType::Other(Some(_)))
+            modifiers.is_empty() && scalar.is_some_and(|ty| ty.scalar(context) == ScalarType::Other)
         }
         _ => false,
     }
@@ -1153,7 +1426,11 @@ fn modifier_free(data_type: &DataType, scalar: &ScalarType) -> bool {
 
 /// The part `output` of the rows `rows` of what `evaluation` returns, `None`
 /// when it is a whole row or the columns are not enumerated.
-fn column(evaluation: &QueryEvaluation, output: Output, rows: Rows) -> Option<Evaluation> {
+fn column<Handle: Clone + Ord + core::fmt::Debug>(
+    evaluation: &QueryEvaluation<Handle>,
+    output: Output,
+    rows: Rows,
+) -> Option<Evaluation<Handle>> {
     let Output::Ordinal(position) = output else { return None };
     let mut column = evaluation.columns.as_ref()?.get(position)?.clone();
     let returned = evaluation.rows.one || evaluation.rows.many;
@@ -1162,7 +1439,7 @@ fn column(evaluation: &QueryEvaluation, output: Output, rows: Rows) -> Option<Ev
             column = if returned {
                 column.with_null(true)
             } else {
-                Evaluation::null(column.ty().clone())
+                Evaluation::null(column.ty().cloned())
             };
         }
         Rows::First { .. } | Rows::Each | Rows::Empty => {}
@@ -1172,15 +1449,20 @@ fn column(evaluation: &QueryEvaluation, output: Output, rows: Rows) -> Option<Ev
 
 /// The integers a `FOR` loop's index takes between bounds evaluating to
 /// `lower` and `upper`, which PostgreSQL refuses to be null.
-fn loop_index(lower: &Evaluation, upper: &Evaluation) -> Evaluation {
-    let ty = ScalarType::Integer(pg::IntegerType::Integer);
+fn loop_index<C: Context>(
+    lower: &Evaluation<C::Type>,
+    upper: &Evaluation<C::Type>,
+    context: &C,
+) -> Evaluation<C::Type> {
+    let ty = Type::Builtin(pg::BuiltinType::Integer);
     let mut range = Unlisted::any();
     // A bound of another type is rounded, which may take the index past it.
-    if matches!(lower.ty(), ScalarType::Integer(_)) && matches!(upper.ty(), ScalarType::Integer(_))
+    if matches!(lower.scalar(context), ScalarType::Integer(_))
+        && matches!(upper.scalar(context), ScalarType::Integer(_))
     {
         range.numbers = lower.number_range().hull(&upper.number_range());
     }
-    within_type(Evaluation::new(ty, false, false, eval::Values::Unlisted(range)))
+    within_type(Evaluation::new(ty, false, false, eval::Values::Unlisted(range)), context)
 }
 
 /// The expression `select` gives the column `output` names, `None` for a
@@ -1194,36 +1476,17 @@ fn selected(select: &Select, output: Output) -> Option<&Expr> {
     }
 }
 
-/// The condition one `WHEN` of a `CASE` with a subject tests, that the
-/// subject equals one of the values it lists, `None` when the `WHEN` is no
-/// list of expressions.
-fn matched(subject: &Query, values: &Query) -> Option<Expr> {
+/// The original expressions in a simple `CASE` value list.
+fn case_values(values: &Query) -> Option<impl Iterator<Item = &Expr>> {
     let SetExpr::Select(select) = &*values.body else { return None };
-    if !select.from.is_empty() || select.selection.is_some() {
+    if !select.from.is_empty() || select.selection.is_some() || select.projection.is_empty() {
         return None;
     }
-    let subject = embedded::expression(subject).into_owned();
-    select
-        .projection
-        .iter()
-        .map(|item| {
-            match item {
-                SelectItem::UnnamedExpr(value) => {
-                    Some(Expr::BinaryOp {
-                        left: Box::new(subject.clone()),
-                        op: BinaryOperator::Eq,
-                        right: Box::new(value.clone()),
-                    })
-                }
-                _ => None,
-            }
-        })
-        .reduce(|left, right| {
-            Some(Expr::BinaryOp {
-                left: Box::new(left?),
-                op: BinaryOperator::Or,
-                right: Box::new(right?),
-            })
-        })
-        .flatten()
+    let expressions = select.projection.iter().filter_map(|item| {
+        match item {
+            SelectItem::UnnamedExpr(value) => Some(value),
+            _ => None,
+        }
+    });
+    (expressions.clone().count() == select.projection.len()).then_some(expressions)
 }

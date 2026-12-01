@@ -9,8 +9,8 @@ use sqlparser::{
 };
 use sqlparser_expr_eval::{
     Callee, CalleeKind, Evaluation, Guarantees, NullInput, NullResult, Outcomes, QueryEvaluation,
-    Resolved, Rows, ScalarType, TextRules, Volatility,
-    sql_values::postgres::{IntegerType, PgValue},
+    Resolved, Rows, Type, Volatility, builtin_type,
+    sql_values::postgres::{BuiltinType, PgValue},
 };
 use sqlparser_plpgsql::{
     embedded::{Block, DeclarationKind, DeclaredType, Loop, Node, NodeKind, embedded_sql},
@@ -39,20 +39,25 @@ impl Catalog for Scalars {
 /// of integers, `abs` returning one, `limit_value` naming the integer 3
 /// outside the body, and the tables `one_row`, holding one row whose `k` is
 /// 4, and `no_row`, holding none.
-struct Parameters(Vec<ScalarType>);
+struct Parameters(Vec<Option<Type<()>>>);
 
 impl sqlparser_expr_eval::Context for Parameters {
     type Reference = ();
     type Error = Infallible;
+    type Type = ();
+    type Operator = Infallible;
+    type Function = Infallible;
+    type Cast = Infallible;
+    type OperatorFamily = Infallible;
 
-    fn reference(&mut self, expression: &Expr) -> Result<Option<Resolved<()>>, Infallible> {
+    fn reference(&mut self, expression: &Expr) -> Result<Option<Resolved<(), ()>>, Infallible> {
         let Expr::Identifier(ident) = expression else { return Ok(None) };
         Ok((ident.value == "limit_value").then(|| {
             Resolved { reference: (), evaluation: Evaluation::known(PgValue::Integer(3), INTEGER) }
         }))
     }
 
-    fn callees(&mut self, call: &Function) -> Result<Vec<Callee>, Infallible> {
+    fn callees(&mut self, call: &Function) -> Result<Vec<Callee<()>>, Infallible> {
         let returns_set = match call.name.to_string().as_str() {
             "generate_series" => true,
             "abs" => false,
@@ -76,8 +81,8 @@ impl sqlparser_expr_eval::Context for Parameters {
     fn query(
         &mut self,
         query: &Query,
-        _guarantees: &Guarantees<()>,
-    ) -> Result<QueryEvaluation, Infallible> {
+        _guarantees: &Guarantees<(), ()>,
+    ) -> Result<QueryEvaluation<()>, Infallible> {
         let text = query.to_string();
         let k = Evaluation::known(PgValue::Integer(4), INTEGER);
         Ok(if text.contains("FROM one_row") {
@@ -93,7 +98,11 @@ impl sqlparser_expr_eval::Context for Parameters {
 }
 
 impl values::Context for Parameters {
-    fn variable(&mut self, variable: &Name, fields: &[String]) -> Result<Evaluation, Infallible> {
+    fn variable(
+        &mut self,
+        variable: &Name,
+        fields: &[String],
+    ) -> Result<Evaluation<()>, Infallible> {
         Ok(match variable.kind() {
             NameKind::Parameter { position } => {
                 Evaluation::unknown(self.0[position - 1].clone()).with_error(false)
@@ -101,7 +110,7 @@ impl values::Context for Parameters {
             // A field `f` holds an integer, and reading it raises until the
             // record is assigned.
             _ if fields == ["f"] => Evaluation::unknown(INTEGER),
-            _ => Evaluation::unknown(ScalarType::Unknown).with_error(!fields.is_empty()),
+            _ => Evaluation::unknown(None).with_error(!fields.is_empty()),
         })
     }
 }
@@ -112,19 +121,24 @@ struct Untyped;
 impl sqlparser_expr_eval::Context for Untyped {
     type Reference = ();
     type Error = Infallible;
+    type Type = ();
+    type Operator = Infallible;
+    type Function = Infallible;
+    type Cast = Infallible;
+    type OperatorFamily = Infallible;
 
-    fn reference(&mut self, _expression: &Expr) -> Result<Option<Resolved<()>>, Infallible> {
+    fn reference(&mut self, _expression: &Expr) -> Result<Option<Resolved<(), ()>>, Infallible> {
         Ok(None)
     }
 
-    fn callees(&mut self, _call: &Function) -> Result<Vec<Callee>, Infallible> {
+    fn callees(&mut self, _call: &Function) -> Result<Vec<Callee<()>>, Infallible> {
         Ok(Vec::new())
     }
 }
 
 impl values::Context for Untyped {}
 
-const INTEGER: ScalarType = ScalarType::Integer(IntegerType::Integer);
+const INTEGER: Option<Type<()>> = Some(Type::Builtin(BuiltinType::Integer));
 
 /// A function with one parameter for each of `parameters`.
 fn signature(parameters: &[&str]) -> Signature {
@@ -189,16 +203,21 @@ struct Known(&'static [(&'static str, i64)]);
 impl sqlparser_expr_eval::Context for Known {
     type Reference = ();
     type Error = Infallible;
+    type Type = ();
+    type Operator = Infallible;
+    type Function = Infallible;
+    type Cast = Infallible;
+    type OperatorFamily = Infallible;
 
-    fn reference(&mut self, _expression: &Expr) -> Result<Option<Resolved<()>>, Infallible> {
+    fn reference(&mut self, _expression: &Expr) -> Result<Option<Resolved<(), ()>>, Infallible> {
         Ok(None)
     }
 
-    fn callees(&mut self, _call: &Function) -> Result<Vec<Callee>, Infallible> {
+    fn callees(&mut self, _call: &Function) -> Result<Vec<Callee<()>>, Infallible> {
         Ok(Vec::new())
     }
 
-    fn expression(&mut self, expression: &Expr) -> Result<Option<Evaluation>, Infallible> {
+    fn expression(&mut self, expression: &Expr) -> Result<Option<Evaluation<()>>, Infallible> {
         let text = expression.to_string();
         Ok(self
             .0
@@ -258,7 +277,7 @@ fn a_case_without_else_reaches_its_end_unless_a_when_holds() {
     for (body, index, unmatched) in [(open, 0, true), (set, 1, false)] {
         let block = embedded_sql(body).unwrap();
         let analysis =
-            analysis(&block, &["p"], Parameters(vec![ScalarType::Text(TextRules::DEFAULT)]));
+            analysis(&block, &["p"], Parameters(vec![Some(Type::Builtin(BuiltinType::Text))]));
         let NodeKind::Case(case) = &block.statements[index].kind else { panic!("a CASE") };
         assert_eq!(analysis.unmatched(case), unmatched, "{body}");
         let first = Sql::Expression(returned(&case.branches[0].statements[0]));
@@ -274,7 +293,8 @@ fn a_when_listing_several_values_matches_any_of_them() {
          END CASE; END",
     )
     .unwrap();
-    let analysis = analysis(&block, &["p"], Parameters(vec![ScalarType::Text(TextRules::DEFAULT)]));
+    let analysis =
+        analysis(&block, &["p"], Parameters(vec![Some(Type::Builtin(BuiltinType::Text))]));
     let NodeKind::Case(case) = &block.statements[1].kind else { panic!("a CASE") };
     let otherwise = case.otherwise.as_ref().expect("an ELSE");
     assert!(analysis.reached(Sql::Expression(returned(&case.branches[0].statements[0]))));
@@ -377,9 +397,9 @@ fn an_assignment_its_target_type_refuses_raises_into_the_handler() {
 }
 
 /// The type a context reads a parameter declared `spelled` as.
-fn declared(spelled: &str) -> ScalarType {
+fn declared(spelled: &str) -> Option<Type<()>> {
     let mut parser = Parser::new(&PostgreSqlDialect {}).try_with_sql(spelled).unwrap();
-    ScalarType::of(&parser.parse_data_type().unwrap())
+    builtin_type(&parser.parse_data_type().unwrap()).map(Type::Builtin)
 }
 
 /// Whether assigning the parameter `p` to a variable declared `target`
@@ -421,28 +441,37 @@ struct Domains;
 impl sqlparser_expr_eval::Context for Domains {
     type Reference = ();
     type Error = Infallible;
+    type Type = ();
+    type Operator = Infallible;
+    type Function = Infallible;
+    type Cast = Infallible;
+    type OperatorFamily = Infallible;
 
-    fn reference(&mut self, _expression: &Expr) -> Result<Option<Resolved<()>>, Infallible> {
+    fn reference(&mut self, _expression: &Expr) -> Result<Option<Resolved<(), ()>>, Infallible> {
         Ok(None)
     }
 
-    fn callees(&mut self, _call: &Function) -> Result<Vec<Callee>, Infallible> {
+    fn callees(&mut self, _call: &Function) -> Result<Vec<Callee<()>>, Infallible> {
         Ok(Vec::new())
     }
 
-    fn data_type(&self, data_type: &DataType) -> ScalarType {
+    fn data_type(&self, data_type: &DataType) -> Option<Type<()>> {
         match data_type {
             DataType::Custom(name, _) if name.to_string() == "short" => {
-                ScalarType::Text(TextRules::DEFAULT)
+                Some(Type::Builtin(BuiltinType::Text))
             }
-            _ => ScalarType::of(data_type),
+            _ => builtin_type(data_type).map(Type::Builtin),
         }
     }
 }
 
 impl values::Context for Domains {
-    fn variable(&mut self, _variable: &Name, _fields: &[String]) -> Result<Evaluation, Infallible> {
-        Ok(Evaluation::unknown(ScalarType::Text(TextRules::DEFAULT)).with_error(false))
+    fn variable(
+        &mut self,
+        _variable: &Name,
+        _fields: &[String],
+    ) -> Result<Evaluation<()>, Infallible> {
+        Ok(Evaluation::unknown(Some(Type::Builtin(BuiltinType::Text))).with_error(false))
     }
 }
 
@@ -462,38 +491,51 @@ struct NotNullDomain;
 impl sqlparser_expr_eval::Context for NotNullDomain {
     type Reference = ();
     type Error = Infallible;
+    type Type = ();
+    type Operator = Infallible;
+    type Function = Infallible;
+    type Cast = Infallible;
+    type OperatorFamily = Infallible;
 
-    fn reference(&mut self, _expression: &Expr) -> Result<Option<Resolved<()>>, Infallible> {
+    fn reference(&mut self, _expression: &Expr) -> Result<Option<Resolved<(), ()>>, Infallible> {
         Ok(None)
     }
 
-    fn callees(&mut self, _call: &Function) -> Result<Vec<Callee>, Infallible> {
+    fn callees(&mut self, _call: &Function) -> Result<Vec<Callee<()>>, Infallible> {
         Ok(Vec::new())
     }
 
-    fn data_type(&self, data_type: &DataType) -> ScalarType {
+    fn data_type(&self, data_type: &DataType) -> Option<Type<()>> {
         match data_type {
-            DataType::Custom(name, _) if name.to_string() == "nn" => INTEGER,
-            _ => ScalarType::of(data_type),
+            DataType::Custom(name, _) if name.to_string() == "nn" => Some(Type::Catalog(())),
+            _ => builtin_type(data_type).map(Type::Builtin),
         }
     }
 
-    fn cast_checks(&mut self, data_type: &DataType) -> Result<bool, Infallible> {
-        Ok(matches!(data_type, DataType::Custom(name, _) if name.to_string() == "nn"))
+    fn domain_base(&self, _handle: &()) -> Option<Type<()>> {
+        INTEGER
+    }
+
+    fn cast_checks(&mut self, _handle: &()) -> Result<bool, Infallible> {
+        Ok(true)
     }
 
     fn checked_cast(
         &mut self,
-        _data_type: &DataType,
-        converted: Evaluation,
-    ) -> Result<Evaluation, Infallible> {
+        _handle: &(),
+        converted: Evaluation<()>,
+    ) -> Result<Evaluation<()>, Infallible> {
         let refused = converted.may_be_null();
         Ok(converted.with_error(refused))
     }
 }
 
 impl values::Context for NotNullDomain {
-    fn variable(&mut self, _variable: &Name, _fields: &[String]) -> Result<Evaluation, Infallible> {
+    fn variable(
+        &mut self,
+        _variable: &Name,
+        _fields: &[String],
+    ) -> Result<Evaluation<()>, Infallible> {
         Ok(Evaluation::unknown(INTEGER).with_error(false))
     }
 
@@ -501,7 +543,7 @@ impl values::Context for NotNullDomain {
         &mut self,
         variable: &Name,
         fields: &[String],
-        value: &Evaluation,
+        value: &Evaluation<()>,
     ) -> Result<bool, Infallible> {
         let domain = match (variable.kind(), fields) {
             (NameKind::Parameter { position: 1 }, []) => true,
@@ -868,8 +910,13 @@ struct Bound(i64);
 impl sqlparser_expr_eval::Context for Bound {
     type Reference = ();
     type Error = Infallible;
+    type Type = ();
+    type Operator = Infallible;
+    type Function = Infallible;
+    type Cast = Infallible;
+    type OperatorFamily = Infallible;
 
-    fn reference(&mut self, expression: &Expr) -> Result<Option<Resolved<()>>, Infallible> {
+    fn reference(&mut self, expression: &Expr) -> Result<Option<Resolved<(), ()>>, Infallible> {
         let Expr::Identifier(identifier) = expression else { return Ok(None) };
         Ok((identifier.value == "bound_value").then(|| {
             Resolved {
@@ -879,7 +926,7 @@ impl sqlparser_expr_eval::Context for Bound {
         }))
     }
 
-    fn callees(&mut self, _call: &Function) -> Result<Vec<Callee>, Infallible> {
+    fn callees(&mut self, _call: &Function) -> Result<Vec<Callee<()>>, Infallible> {
         Ok(Vec::new())
     }
 }
@@ -907,11 +954,16 @@ struct Columns(&'static [&'static str]);
 impl sqlparser_expr_eval::Context for Columns {
     type Reference = &'static str;
     type Error = Infallible;
+    type Type = ();
+    type Operator = Infallible;
+    type Function = Infallible;
+    type Cast = Infallible;
+    type OperatorFamily = Infallible;
 
     fn reference(
         &mut self,
         expression: &Expr,
-    ) -> Result<Option<Resolved<&'static str>>, Infallible> {
+    ) -> Result<Option<Resolved<&'static str, ()>>, Infallible> {
         let Expr::Identifier(identifier) = expression else { return Ok(None) };
         let (reference, null) = match identifier.value.as_str() {
             "a" => ("a", false),
@@ -922,7 +974,7 @@ impl sqlparser_expr_eval::Context for Columns {
         Ok(Some(Resolved { reference, evaluation }))
     }
 
-    fn callees(&mut self, _call: &Function) -> Result<Vec<Callee>, Infallible> {
+    fn callees(&mut self, _call: &Function) -> Result<Vec<Callee<()>>, Infallible> {
         Ok(Vec::new())
     }
 
@@ -932,7 +984,11 @@ impl sqlparser_expr_eval::Context for Columns {
 }
 
 impl values::Context for Columns {
-    fn variable(&mut self, _variable: &Name, _fields: &[String]) -> Result<Evaluation, Infallible> {
+    fn variable(
+        &mut self,
+        _variable: &Name,
+        _fields: &[String],
+    ) -> Result<Evaluation<()>, Infallible> {
         Ok(Evaluation::unknown(INTEGER).with_error(false))
     }
 }
@@ -1228,4 +1284,205 @@ fn loops(nodes: &[Node]) -> Vec<&Loop> {
 /// `text` parsed as one PostgreSQL expression.
 fn parsed(text: &str) -> Expr {
     Parser::new(&PostgreSqlDialect {}).try_with_sql(text).unwrap().parse_expr().unwrap()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CaseOperator {
+    Equality(bool),
+    Addition,
+}
+
+struct CaseCatalog<'body> {
+    statement: &'body sqlparser_plpgsql::embedded::Case,
+    equality: Option<bool>,
+}
+
+impl sqlparser_expr_eval::Context for CaseCatalog<'_> {
+    type Reference = ();
+    type Type = ();
+    type Operator = CaseOperator;
+    type Function = Infallible;
+    type Cast = Infallible;
+    type OperatorFamily = Infallible;
+    type Error = Infallible;
+
+    fn has_catalog(&self) -> bool {
+        true
+    }
+
+    fn reference(&mut self, _expression: &Expr) -> Result<Option<Resolved<(), ()>>, Infallible> {
+        Ok(None)
+    }
+
+    fn callees(&mut self, _call: &Function) -> Result<Vec<Callee<()>>, Infallible> {
+        Ok(Vec::new())
+    }
+
+    fn operator(
+        &mut self,
+        handle: &CaseOperator,
+    ) -> Result<
+        Option<sqlparser_expr_eval::OperatorDescription<CaseOperator, Infallible, Infallible, ()>>,
+        Infallible,
+    > {
+        let (operator, returns) = match handle {
+            CaseOperator::Equality(true) => {
+                (sqlparser::ast::BinaryOperator::Eq, BuiltinType::Boolean)
+            }
+            CaseOperator::Equality(false) => {
+                (sqlparser::ast::BinaryOperator::NotEq, BuiltinType::Boolean)
+            }
+            CaseOperator::Addition => (sqlparser::ast::BinaryOperator::Plus, BuiltinType::Integer),
+        };
+        Ok(Some(sqlparser_expr_eval::OperatorDescription::builtin(
+            operator,
+            Type::Builtin(returns),
+        )))
+    }
+
+    fn operator_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<
+        Option<sqlparser_expr_eval::OperatorCoercions<CaseOperator, Infallible, ()>>,
+        Infallible,
+    > {
+        let original_addition = self
+            .statement
+            .subject
+            .as_deref()
+            .into_iter()
+            .chain(self.statement.branches.iter().map(|branch| branch.condition.as_ref()))
+            .any(|query| {
+                sqlparser::ast::visit_expressions(query, |original| {
+                    if core::ptr::eq(original, expression)
+                        && matches!(
+                            original,
+                            Expr::BinaryOp { op: sqlparser::ast::BinaryOperator::Plus, .. }
+                        )
+                    {
+                        core::ops::ControlFlow::Break(())
+                    } else {
+                        core::ops::ControlFlow::Continue(())
+                    }
+                })
+                .is_break()
+            });
+        Ok(original_addition.then_some(sqlparser_expr_eval::OperatorCoercions {
+            operator: CaseOperator::Addition,
+            left: None,
+            right: None,
+        }))
+    }
+}
+
+impl values::Context for CaseCatalog<'_> {
+    fn case_comparison(
+        &mut self,
+        subject: &Query,
+        values: &Query,
+        position: usize,
+    ) -> Result<
+        Option<sqlparser_expr_eval::OperatorCoercions<CaseOperator, Infallible, ()>>,
+        Infallible,
+    > {
+        let known_subject = self
+            .statement
+            .subject
+            .as_deref()
+            .is_some_and(|original| core::ptr::eq(original, subject));
+        let known_value = self.statement.branches.iter().any(|branch| {
+            let sqlparser::ast::SetExpr::Select(select) = &*branch.condition.body else {
+                return false;
+            };
+            core::ptr::eq(branch.condition.as_ref(), values) && position < select.projection.len()
+        });
+        Ok(self.equality.filter(|_| known_subject && known_value).map(|equality| {
+            sqlparser_expr_eval::OperatorCoercions {
+                operator: CaseOperator::Equality(equality),
+                left: None,
+                right: None,
+            }
+        }))
+    }
+}
+
+#[test]
+fn a_simple_case_reads_each_original_value_operator_plan() {
+    let block = embedded_sql(
+        "DECLARE x int := 2; BEGIN CASE x WHEN 1 THEN RETURN 'one'; \
+         WHEN 2, 3 THEN RETURN 'two'; END CASE; END",
+    )
+    .unwrap();
+    let NodeKind::Case(statement) = &block.statements[0].kind else { panic!("a CASE") };
+    let analysis = analysis(&block, &[], CaseCatalog { statement, equality: Some(true) });
+    assert!(!analysis.unmatched(statement));
+    assert!(!analysis.reached(Sql::Expression(returned(&statement.branches[0].statements[0]))));
+    assert!(analysis.reached(Sql::Expression(returned(&statement.branches[1].statements[0]))));
+}
+
+#[test]
+fn a_simple_case_obeys_the_selected_operator() {
+    let block =
+        embedded_sql("DECLARE x int := 2; BEGIN CASE x WHEN 1 THEN RETURN 'one'; END CASE; END")
+            .unwrap();
+    let NodeKind::Case(statement) = &block.statements[0].kind else { panic!("a CASE") };
+    let analysis = analysis(&block, &[], CaseCatalog { statement, equality: Some(false) });
+    assert!(!analysis.unmatched(statement));
+    assert!(analysis.reached(Sql::Expression(returned(&statement.branches[0].statements[0]))));
+}
+
+#[test]
+fn a_simple_case_without_a_catalog_plan_keeps_both_paths() {
+    let block =
+        embedded_sql("DECLARE x int := 2; BEGIN CASE x WHEN 2 THEN RETURN 'two'; END CASE; END")
+            .unwrap();
+    let NodeKind::Case(statement) = &block.statements[0].kind else { panic!("a CASE") };
+    let analysis = analysis(&block, &[], CaseCatalog { statement, equality: None });
+    assert!(analysis.unmatched(statement));
+    assert!(analysis.reached(Sql::Expression(returned(&statement.branches[0].statements[0]))));
+}
+
+#[test]
+fn a_simple_case_preserves_nested_operand_occurrences() {
+    let block = embedded_sql(
+        "DECLARE x int := 2; BEGIN CASE (x + 0) + 0 \
+         WHEN 1 + 0, (2 + 0) + 0 THEN RETURN 'two'; END CASE; END",
+    )
+    .unwrap();
+    let NodeKind::Case(statement) = &block.statements[0].kind else { panic!("a CASE") };
+    let analysis = analysis(&block, &[], CaseCatalog { statement, equality: Some(true) });
+    assert!(!analysis.unmatched(statement));
+    assert!(analysis.reached(Sql::Expression(returned(&statement.branches[0].statements[0]))));
+}
+
+#[test]
+fn a_simple_case_value_list_keeps_null_separate_from_false() {
+    for (values, unmatched) in [("NULL, 2", false), ("NULL, 1", true), ("1, NULL", true)] {
+        let block = embedded_sql(&format!(
+            "DECLARE x int := 2; BEGIN CASE x WHEN {values} THEN RETURN 'two'; END CASE; END"
+        ))
+        .unwrap();
+        let NodeKind::Case(statement) = &block.statements[0].kind else { panic!("a CASE") };
+        let analysis = analysis(&block, &[], CaseCatalog { statement, equality: Some(true) });
+        assert_eq!(analysis.unmatched(statement), unmatched, "{values}");
+        assert_eq!(
+            analysis.reached(Sql::Expression(returned(&statement.branches[0].statements[0]))),
+            !unmatched,
+            "{values}"
+        );
+    }
+}
+
+#[test]
+fn an_aliased_case_value_keeps_both_paths_reachable() {
+    let block = embedded_sql(
+        "BEGIN CASE 1 WHEN 1 AS label THEN RETURN 'match'; ELSE RETURN 'other'; END CASE; END",
+    )
+    .unwrap();
+    let NodeKind::Case(statement) = &block.statements[0].kind else { panic!("a CASE") };
+    let analysis = analysis(&block, &[], Untyped);
+    assert!(analysis.reached(Sql::Expression(returned(&statement.branches[0].statements[0]))));
+    let otherwise = statement.otherwise.as_ref().unwrap();
+    assert!(analysis.reached(Sql::Expression(returned(&otherwise[0]))));
 }
