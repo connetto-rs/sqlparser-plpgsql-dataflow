@@ -8,7 +8,7 @@ use sqlparser::{
 };
 use sqlparser_expr_eval::{
     self as eval, Callee, Evaluation, Guarantees, Resolved, Type,
-    sql_values::postgres::{BuiltinType, PgValue},
+    sql_values::postgres::{BuiltinType, PgArray, PgValue},
 };
 use sqlparser_plpgsql::{
     embedded::{NodeKind, embedded_sql},
@@ -153,6 +153,32 @@ impl eval::Context for Schema {
         }))
     }
 
+    fn explicit_coercion(
+        &mut self,
+        _: &Type<u32>,
+        target: &Type<u32>,
+    ) -> Result<Option<eval::Coercion<(), u32>>, Infallible> {
+        Ok(Some(eval::Coercion {
+            target: target.clone(),
+            steps: vec![eval::CoercionStep::Function(())],
+        }))
+    }
+
+    fn case_comparison(
+        &mut self,
+        _: &Expr,
+        _: usize,
+    ) -> Result<Option<eval::OperatorCoercions<BinaryOperator, (), u32>>, Infallible> {
+        Ok(Some(comparison(BinaryOperator::Eq)))
+    }
+
+    fn root_conversion(
+        &mut self,
+        root: &Expr,
+    ) -> Result<Option<eval::Coercion<(), u32>>, Infallible> {
+        Ok((root.to_string() == "'42'").then(integer_input))
+    }
+
     fn operator(
         &mut self,
         operator: &BinaryOperator,
@@ -267,7 +293,7 @@ impl values::Context for Schema {}
 
 /// Evaluate an expression through both the procedural wrapper and its catalog.
 fn parity(source: &str) -> Evaluation<u32> {
-    let block = embedded_sql("BEGIN RETURN 1; END").unwrap();
+    let block = embedded_sql(&format!("BEGIN RETURN {source}; END")).unwrap();
     let NodeKind::Return { value: Some(query) } = &block.statements[0].kind else {
         panic!("return expression")
     };
@@ -379,5 +405,33 @@ fn enum_assignment_retains_the_selected_label() {
     let result = analysis.truth_under(Sql::Expression(query), &expression).unwrap().unwrap();
     assert_eq!(result.ty(), Some(&Type::Catalog(1)));
     assert_eq!(result.constant(), Some(&PgValue::Text("happy".into())));
+    assert!(!result.may_raise());
+}
+
+#[test]
+fn array_cast_uses_catalog_element_coercion() {
+    let result = parity("ARRAY[7, 8]::bigint[]");
+    assert_eq!(
+        result.constant(),
+        Some(&PgValue::Array(PgArray::new(vec![
+            Some(PgValue::Integer(7)),
+            Some(PgValue::Integer(8)),
+        ])))
+    );
+    assert!(!result.may_raise());
+}
+
+#[test]
+fn simple_case_uses_catalog_equality() {
+    let result = parity("CASE '7' WHEN 6 THEN 1 WHEN 7 THEN 2 ELSE 3 END");
+    assert_eq!(result.constant(), Some(&PgValue::Integer(2)));
+    assert!(!result.may_raise());
+}
+
+#[test]
+fn stored_root_uses_catalog_conversion() {
+    let result = parity("'42'");
+    assert_eq!(result.constant(), Some(&PgValue::Integer(42)));
+    assert_eq!(result.ty(), Some(&Type::Builtin(BuiltinType::Integer)));
     assert!(!result.may_raise());
 }

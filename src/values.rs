@@ -1127,6 +1127,30 @@ impl<C: Context> eval::Context for Scope<'_, C> {
         self.context.explicit_cast(cast, source)
     }
 
+    fn explicit_coercion(
+        &mut self,
+        source: &Type<Self::Type>,
+        target: &Type<Self::Type>,
+    ) -> Result<Option<eval::Coercion<Self::Cast, Self::Type>>, Self::Error> {
+        self.context.explicit_coercion(source, target)
+    }
+
+    fn case_comparison(
+        &mut self,
+        expression: &Expr,
+        position: usize,
+    ) -> Result<Option<eval::OperatorCoercions<Self::Operator, Self::Cast, Self::Type>>, Self::Error>
+    {
+        eval::Context::case_comparison(self.context, expression, position)
+    }
+
+    fn root_conversion(
+        &mut self,
+        root: &Expr,
+    ) -> Result<Option<eval::Coercion<Self::Cast, Self::Type>>, Self::Error> {
+        self.context.root_conversion(root)
+    }
+
     fn operator_coercions(
         &mut self,
         expression: &Expr,
