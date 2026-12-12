@@ -1187,6 +1187,16 @@ impl<C: Context> eval::Context for Scope<'_, C> {
         self.context.quantified_coercions(expression)
     }
 
+    fn row_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<
+        Option<Vec<Option<eval::OperatorCoercions<Self::Operator, Self::Cast, Self::Type>>>>,
+        Self::Error,
+    > {
+        self.context.row_coercions(expression)
+    }
+
     fn range_coercions(
         &mut self,
         expression: &Expr,

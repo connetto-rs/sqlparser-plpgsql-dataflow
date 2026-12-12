@@ -1486,3 +1486,117 @@ fn an_aliased_case_value_keeps_both_paths_reachable() {
     let otherwise = statement.otherwise.as_ref().unwrap();
     assert!(analysis.reached(Sql::Expression(returned(&otherwise[0]))));
 }
+
+/// The operator a row `=` or `<>` resolves each of its field pairs to.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum RowEquality {
+    Equal,
+    NotEqual,
+}
+
+/// A catalog resolving every row `=` or `<>` through its own equality
+/// operator, each field pair resolved and none converted.
+struct RowCatalog;
+
+impl sqlparser_expr_eval::Context for RowCatalog {
+    type Reference = ();
+    type Error = Infallible;
+    type Type = ();
+    type Operator = RowEquality;
+    type Function = Infallible;
+    type Cast = Infallible;
+    type OperatorFamily = Infallible;
+
+    fn has_catalog(&self) -> bool {
+        true
+    }
+
+    fn reference(&mut self, _expression: &Expr) -> Result<Option<Resolved<(), ()>>, Infallible> {
+        Ok(None)
+    }
+
+    fn callees(&mut self, _call: &Function) -> Result<Vec<Callee<()>>, Infallible> {
+        Ok(Vec::new())
+    }
+
+    fn operator(
+        &mut self,
+        handle: &RowEquality,
+    ) -> Result<
+        Option<sqlparser_expr_eval::OperatorDescription<RowEquality, Infallible, Infallible, ()>>,
+        Infallible,
+    > {
+        let (operator, returns) = match handle {
+            RowEquality::Equal => (sqlparser::ast::BinaryOperator::Eq, BuiltinType::Boolean),
+            RowEquality::NotEqual => (sqlparser::ast::BinaryOperator::NotEq, BuiltinType::Boolean),
+        };
+        Ok(Some(sqlparser_expr_eval::OperatorDescription::builtin(
+            operator,
+            Type::Builtin(returns),
+        )))
+    }
+
+    fn row_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<
+        Option<Vec<Option<sqlparser_expr_eval::OperatorCoercions<RowEquality, Infallible, ()>>>>,
+        Infallible,
+    > {
+        let Expr::BinaryOp { left, op, right } = expression else { return Ok(None) };
+        let equality = match op {
+            sqlparser::ast::BinaryOperator::Eq => RowEquality::Equal,
+            sqlparser::ast::BinaryOperator::NotEq => RowEquality::NotEqual,
+            _ => return Ok(None),
+        };
+        let (Expr::Tuple(fields), Expr::Tuple(other)) = (left.as_ref(), right.as_ref()) else {
+            return Ok(None);
+        };
+        if fields.is_empty() || fields.len() != other.len() {
+            return Ok(None);
+        }
+        Ok(Some(
+            (0..fields.len())
+                .map(|_| {
+                    Some(sqlparser_expr_eval::OperatorCoercions {
+                        operator: equality.clone(),
+                        left: None,
+                        right: None,
+                    })
+                })
+                .collect(),
+        ))
+    }
+}
+
+impl values::Context for RowCatalog {}
+
+#[test]
+fn a_row_equality_reads_the_fields_the_context_resolves() {
+    // PostgreSQL answers `yes`, the row equality holding for the declared
+    // values.
+    let block = embedded_sql(
+        "DECLARE number integer := 2; other integer := 3; \
+         BEGIN IF (number, other) = (2, 3) THEN RETURN 'yes'; ELSE RETURN 'no'; END IF; END",
+    )
+    .unwrap();
+    let mut analysis = analysis(&block, &[], RowCatalog);
+    assert_eq!(outcomes(&mut analysis, if_condition(&block.statements[0])), Outcomes::TRUE);
+    let NodeKind::If(choice) = &block.statements[0].kind else { panic!("an IF") };
+    assert!(!analysis.reached(Sql::Expression(returned(&choice.otherwise[0]))));
+}
+
+#[test]
+fn a_row_inequality_reads_the_fields_the_context_resolves() {
+    // PostgreSQL answers `no`, the row inequality failing for the declared
+    // values.
+    let block = embedded_sql(
+        "DECLARE number integer := 2; other integer := 3; \
+         BEGIN IF (number, other) <> (2, 3) THEN RETURN 'yes'; ELSE RETURN 'no'; END IF; END",
+    )
+    .unwrap();
+    let mut analysis = analysis(&block, &[], RowCatalog);
+    assert_eq!(outcomes(&mut analysis, if_condition(&block.statements[0])), Outcomes::FALSE);
+    let NodeKind::If(choice) = &block.statements[0].kind else { panic!("an IF") };
+    assert!(!analysis.reached(Sql::Expression(returned(&choice.branches[0].statements[0]))));
+}
