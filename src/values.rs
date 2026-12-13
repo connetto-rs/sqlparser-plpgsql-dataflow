@@ -21,7 +21,7 @@ use sqlparser::{
 use sqlparser_expr_eval::{
     self as eval, Callee, CalleeKind, Evaluation, Guarantees, Interval, Outcomes,
     PostgreSqlOptions, QueryEvaluation, Resolved, ScalarType, Subject, TextRules, Type, Unlisted,
-    evaluate, evaluate_comparison, implied, implied_comparison, sql_values::postgres as pg,
+    evaluate, implied, sql_values::postgres as pg,
 };
 use sqlparser_plpgsql::{
     embedded::{
@@ -700,38 +700,17 @@ impl<C: Context> Values<C> {
         let tested = embedded::expression(subject);
         let (mut scope, options) =
             self.scope([Some(Sql::Expression(subject)), Some(Sql::Expression(values))]);
-        let dialect = PostgreSqlDialect {};
-        let mut pending = Cow::Borrowed(state);
-        for (position, value) in expressions.enumerate() {
-            if pending.is_impossible() {
-                break;
-            }
-            let plan = Context::case_comparison(&mut *scope.context, subject, values, position)?;
-            let evaluation = evaluate_comparison(
-                &tested,
-                value,
-                plan.as_ref(),
-                &dialect,
-                options,
-                &mut scope,
-                &pending,
-            )?;
-            if evaluation.may_raise() {
-                return Ok(true);
-            }
-            let remaining = implied_comparison(
-                &tested,
-                value,
-                plan.as_ref(),
-                Outcomes::NOT_TRUE,
-                &dialect,
-                options,
-                &mut scope,
-                &pending,
-            )?;
-            pending = Cow::Owned(pending.meet(&remaining));
-        }
-        Ok(false)
+        eval::may_raise_match(
+            &tested,
+            expressions,
+            |scope, position| {
+                Context::case_comparison(&mut *scope.context, subject, values, position)
+            },
+            &PostgreSqlDialect {},
+            options,
+            &mut scope,
+            state,
+        )
     }
 
     /// Narrows the paths through a simple `CASE` value list.
@@ -746,51 +725,24 @@ impl<C: Context> Values<C> {
         let tested = embedded::expression(subject);
         let (mut scope, options) =
             self.scope([Some(Sql::Expression(subject)), Some(Sql::Expression(values))]);
-        let dialect = PostgreSqlDialect {};
-        let mut truth = State::impossible();
-        let mut falsity = state;
-        let mut null = State::impossible();
-        for (position, value) in expressions.enumerate() {
-            if falsity.is_impossible() && null.is_impossible() {
-                break;
-            }
-            let plan = Context::case_comparison(&mut *scope.context, subject, values, position)?;
-            let mut restrict = |inputs: &State<C::Reference, C::Type>, outcomes| {
-                if inputs.is_impossible() {
-                    return Ok(State::impossible());
-                }
-                implied_comparison(
-                    &tested,
-                    value,
-                    plan.as_ref(),
-                    outcomes,
-                    &dialect,
-                    options,
-                    &mut scope,
-                    inputs,
-                )
-                .map(|implied| inputs.meet(&implied))
-            };
-            if outcomes.truth {
-                truth = truth
-                    .join(&restrict(&falsity, Outcomes::TRUE)?)
-                    .join(&restrict(&null, Outcomes::TRUE)?);
-            }
-            let next_null =
-                restrict(&falsity, Outcomes::NULL)?.join(&restrict(&null, Outcomes::NOT_TRUE)?);
-            falsity = restrict(&falsity, Outcomes::FALSE)?;
-            null = next_null;
-        }
-        let mut narrowed = truth;
-        if outcomes.falsity {
-            narrowed = narrowed.join(&falsity);
-        }
-        if outcomes.null {
-            narrowed = narrowed.join(&null);
-        }
-        narrowed
-            .retain(|subject| matches!(subject, Subject::Reference(Reference::Variable { .. })));
-        Ok(narrowed)
+        eval::implied_match(
+            &tested,
+            expressions,
+            |scope, position| {
+                Context::case_comparison(&mut *scope.context, subject, values, position)
+            },
+            outcomes,
+            &PostgreSqlDialect {},
+            options,
+            &mut scope,
+            &state,
+        )
+        .map(|mut narrowed| {
+            narrowed.retain(|subject| {
+                matches!(subject, Subject::Reference(Reference::Variable { .. }))
+            });
+            narrowed
+        })
     }
 
     /// Whether `declaration` may raise as its block starts under `state`.
