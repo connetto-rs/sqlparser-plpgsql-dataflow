@@ -14,7 +14,7 @@ use core::ops::ControlFlow;
 use sqlparser::{
     ast::{
         DataType, ExactNumberInfo, Expr, Function, GroupByExpr, ObjectName, Query, Select,
-        SelectItem, SetExpr, Statement, Value, ValueWithSpan, visit_expressions,
+        SelectItem, SetExpr, Statement, Value, ValueWithSpan,
     },
     dialect::PostgreSqlDialect,
 };
@@ -29,6 +29,7 @@ use sqlparser_plpgsql::{
     },
     namespace::{self, Name, NameKind, Signature, Sql},
 };
+use sqlparser_walk::walk_expressions;
 
 use crate::{
     Catalog, Domain, Ending, Error, Escape, Flow, Found, Output, Part, Return, Rows, Source, Step,
@@ -349,11 +350,11 @@ impl<C: Context> Values<C> {
                 ControlFlow::<()>::Continue(())
             };
             let _ = match site.sql {
-                Sql::Statement(statement) => visit_expressions(statement, &mut resolve),
-                Sql::Expression(query) => visit_expressions(query, &mut resolve),
+                Sql::Statement(statement) => walk_expressions(statement, &mut resolve),
+                Sql::Expression(query) => walk_expressions(query, &mut resolve),
                 Sql::Dynamic(dynamic) => {
-                    let _ = visit_expressions(&dynamic.command, &mut resolve);
-                    visit_expressions(&dynamic.arguments, &mut resolve)
+                    let _ = walk_expressions(&dynamic.command, &mut resolve);
+                    walk_expressions(&dynamic.arguments, &mut resolve)
                 }
             };
             names.insert(SiteKey::of(site.sql), table);
@@ -633,7 +634,7 @@ impl<C: Context> Values<C> {
         if !plain {
             return Ok(None);
         }
-        let read = visit_expressions(&select.projection, |expression| {
+        let read = walk_expressions(&select.projection, |expression| {
             let Expr::Function(call) = expression else { return ControlFlow::Continue(()) };
             match self.context.callees(call) {
                 Ok(callees)
@@ -997,7 +998,7 @@ impl<C: Context> eval::Context for Scope<'_, C> {
     /// variable of the body answers, since it knows no variable.
     fn expression(&mut self, expression: &Expr) -> Result<Option<Evaluation<C::Type>>, C::Error> {
         let names = self.names;
-        let reads_variable = visit_expressions(expression, |inner| {
+        let reads_variable = walk_expressions(expression, |inner| {
             match parts(inner) {
                 Some(parts) if names.iter().flatten().any(|names| names.contains_key(&parts)) => {
                     ControlFlow::Break(())
