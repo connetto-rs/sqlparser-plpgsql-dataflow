@@ -6,7 +6,7 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use core::ops::ControlFlow;
 
-use sqlparser::ast::{Expr, Query, Statement, Value, visit_expressions};
+use sqlparser::ast::{Expr, Query, Statement, Value};
 use sqlparser_plpgsql::{
     embedded::{DeclarationKind, DeclaredType, Dynamic, NodeKind, embedded_sql},
     namespace::{FunctionKind, Name, NameKind, Namespace, Signature, Sql},
@@ -132,7 +132,7 @@ fn named<'namespace>(
 ) -> Vec<&'namespace Name> {
     let mut names: Vec<&Name> = Vec::new();
     for query in core::iter::once(&*dynamic.command).chain(&dynamic.arguments) {
-        let _ = visit_expressions(query, |expr| {
+        let _ = sqlparser_walk::walk_expressions(query, |expr| {
             let parts: Vec<String> = match expr {
                 Expr::Identifier(ident) => vec![ident.value.to_lowercase()],
                 Expr::CompoundIdentifier(idents) => {

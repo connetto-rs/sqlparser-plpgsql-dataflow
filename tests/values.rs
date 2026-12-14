@@ -1354,7 +1354,7 @@ impl sqlparser_expr_eval::Context for CaseCatalog<'_> {
             .into_iter()
             .chain(self.statement.branches.iter().map(|branch| branch.condition.as_ref()))
             .any(|query| {
-                sqlparser::ast::visit_expressions(query, |original| {
+                sqlparser_walk::walk_expressions(query, |original| {
                     if core::ptr::eq(original, expression)
                         && matches!(
                             original,
