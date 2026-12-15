@@ -7,7 +7,7 @@ use sqlparser::{
     parser::Parser,
 };
 use sqlparser_expr_eval::{
-    self as eval, Callee, Evaluation, Guarantees, Resolved, Type,
+    self as eval, Callee, Evaluation, Guarantees, Raises, Resolved, Type,
     sql_values::postgres::{BuiltinType, PgArray, PgValue},
 };
 use sqlparser_plpgsql::{
@@ -79,7 +79,7 @@ impl eval::Context for Schema {
             reference: identifier.value.clone(),
             evaluation: Evaluation::unknown(Type::Catalog(identity))
                 .with_null(false)
-                .with_error(false),
+                .with_raises(Raises::Never),
         }))
     }
 

@@ -20,8 +20,8 @@ use sqlparser::{
 };
 use sqlparser_expr_eval::{
     self as eval, Callee, CalleeKind, Evaluation, Guarantees, Interval, Outcomes,
-    PostgreSqlOptions, QueryEvaluation, Resolved, ScalarType, Subject, TextRules, Type, Unlisted,
-    evaluate, implied, sql_values::postgres as pg,
+    PostgreSqlOptions, QueryEvaluation, Raises, Resolved, ScalarType, Subject, TextRules, Type,
+    Unlisted, evaluate, implied, sql_values::postgres as pg,
 };
 use sqlparser_plpgsql::{
     embedded::{
@@ -95,7 +95,7 @@ pub trait Context: eval::Context {
         fields: &[String],
     ) -> Result<Evaluation<Self::Type>, Self::Error> {
         let _ = variable;
-        Ok(Evaluation::unknown(None).with_error(!fields.is_empty()))
+        Ok(Evaluation::unknown(None).with_raises(Raises::Any.when(!fields.is_empty())))
     }
 
     /// What a parameter, `$0` or trigger variable, or its field at `fields`,
@@ -446,12 +446,12 @@ impl<C: Context> Values<C> {
         } else {
             eval::Values::Unlisted(Unlisted::any())
         };
-        let error = value.may_raise() || !value.values().is_empty();
+        let raises = if value.values().is_empty() { value.raises() } else { Raises::Any };
         Ok((
             Evaluation::new(
                 Type::Builtin(pg::BuiltinType::Boolean),
                 value.may_be_null(),
-                error,
+                raises,
                 values,
             ),
             false,
@@ -586,7 +586,7 @@ impl<C: Context> Values<C> {
                         outcomes = outcomes.union(Outcomes::FALSE);
                     }
                 }
-                return Ok(Some(Evaluation::condition(outcomes, false)));
+                return Ok(Some(Evaluation::condition(outcomes, Raises::Never)));
             }
             Source::CursorName
             | Source::PortalName
@@ -778,7 +778,7 @@ impl<'body, C: Context> Domain<'body> for Values<C> {
             let evaluation = match name.kind() {
                 // PostgreSQL sets `FOUND` false as each call starts.
                 NameKind::Found => {
-                    fields.is_empty().then(|| Evaluation::condition(Outcomes::FALSE, false))
+                    fields.is_empty().then(|| Evaluation::condition(Outcomes::FALSE, Raises::Never))
                 }
                 _ => self.context.entry(name, fields)?,
             };
@@ -1269,7 +1269,7 @@ fn base<C: Context>(
     if let Some(known) = bases.get(&key) {
         return Ok(known.clone());
     }
-    let own = |ty: Option<Type<C::Type>>| Some(Evaluation::unknown(ty).with_error(false));
+    let own = |ty: Option<Type<C::Type>>| Some(Evaluation::unknown(ty).with_raises(Raises::Never));
     let evaluation = match (name.kind(), fields) {
         (NameKind::Found, []) => own(Some(Type::Builtin(pg::BuiltinType::Boolean))),
         (NameKind::LoopIndex { .. }, []) => own(Some(Type::Builtin(pg::BuiltinType::Integer))),
@@ -1282,7 +1282,7 @@ fn base<C: Context>(
                     match &variable.data_type {
                         DeclaredType::Data(data_type) => {
                             let ty = context.data_type(data_type);
-                            let mut evaluation = Evaluation::unknown(ty).with_error(false);
+                            let mut evaluation = Evaluation::unknown(ty).with_raises(Raises::Never);
                             if matches!(evaluation.scalar(context), ScalarType::Text(_))
                                 && let Some(collation) = &variable.collation
                             {
@@ -1317,8 +1317,12 @@ fn within_type<C: Context>(evaluation: Evaluation<C::Type>, context: &C) -> Eval
     let mut range = Unlisted::any();
     range.numbers =
         Interval::point(pg::PgNumeric::from(low)).hull(&Interval::point(pg::PgNumeric::from(high)));
-    let bounds =
-        Evaluation::new(evaluation.ty().cloned(), true, false, eval::Values::Unlisted(range));
+    let bounds = Evaluation::new(
+        evaluation.ty().cloned(),
+        true,
+        Raises::Never,
+        eval::Values::Unlisted(range),
+    );
     evaluation.meet(&bounds)
 }
 
@@ -1347,7 +1351,7 @@ fn assigned<C: Context>(
         (Evaluation::unknown(target.cloned()).with_null(value.may_be_null()), true)
     };
     raises |= value.may_raise() || (not_null && value.may_be_null());
-    (converted.with_error(false).meet(base), raises)
+    (converted.with_raises(Raises::Never).meet(base), raises)
 }
 
 /// Whether assigning a value of type `source` to a target of type `target`
@@ -1449,7 +1453,7 @@ fn loop_index<C: Context>(
     {
         range.numbers = lower.number_range().hull(&upper.number_range());
     }
-    within_type(Evaluation::new(ty, false, false, eval::Values::Unlisted(range)), context)
+    within_type(Evaluation::new(ty, false, Raises::Never, eval::Values::Unlisted(range)), context)
 }
 
 /// The expression `select` gives the column `output` names, `None` for a
