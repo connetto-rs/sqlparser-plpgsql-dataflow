@@ -9,7 +9,7 @@ use sqlparser::{
 };
 use sqlparser_expr_eval::{
     Callee, CalleeKind, Evaluation, Guarantees, NullInput, NullResult, Outcomes, QueryEvaluation,
-    Resolved, Rows, Type, Volatility, builtin_type,
+    Raises, Resolved, Rows, Type, Volatility, builtin_type,
     sql_values::postgres::{BuiltinType, PgValue},
 };
 use sqlparser_plpgsql::{
@@ -105,12 +105,12 @@ impl values::Context for Parameters {
     ) -> Result<Evaluation<()>, Infallible> {
         Ok(match variable.kind() {
             NameKind::Parameter { position } => {
-                Evaluation::unknown(self.0[position - 1].clone()).with_error(false)
+                Evaluation::unknown(self.0[position - 1].clone()).with_raises(Raises::Never)
             }
             // A field `f` holds an integer, and reading it raises until the
             // record is assigned.
             _ if fields == ["f"] => Evaluation::unknown(INTEGER),
-            _ => Evaluation::unknown(None).with_error(!fields.is_empty()),
+            _ => Evaluation::unknown(None).with_raises(Raises::Any.when(!fields.is_empty())),
         })
     }
 }
@@ -471,7 +471,7 @@ impl values::Context for Domains {
         _variable: &Name,
         _fields: &[String],
     ) -> Result<Evaluation<()>, Infallible> {
-        Ok(Evaluation::unknown(Some(Type::Builtin(BuiltinType::Text))).with_error(false))
+        Ok(Evaluation::unknown(Some(Type::Builtin(BuiltinType::Text))).with_raises(Raises::Never))
     }
 }
 
@@ -526,7 +526,7 @@ impl sqlparser_expr_eval::Context for NotNullDomain {
         converted: Evaluation<()>,
     ) -> Result<Evaluation<()>, Infallible> {
         let refused = converted.may_be_null();
-        Ok(converted.with_error(refused))
+        Ok(converted.with_raises(Raises::Only(sqlstate::pg::CHECK_VIOLATION).when(refused)))
     }
 }
 
@@ -536,7 +536,7 @@ impl values::Context for NotNullDomain {
         _variable: &Name,
         _fields: &[String],
     ) -> Result<Evaluation<()>, Infallible> {
-        Ok(Evaluation::unknown(INTEGER).with_error(false))
+        Ok(Evaluation::unknown(INTEGER).with_raises(Raises::Never))
     }
 
     fn domain_may_refuse(
@@ -970,7 +970,7 @@ impl sqlparser_expr_eval::Context for Columns {
             "c" => ("c", true),
             _ => return Ok(None),
         };
-        let evaluation = Evaluation::unknown(INTEGER).with_null(null).with_error(false);
+        let evaluation = Evaluation::unknown(INTEGER).with_null(null).with_raises(Raises::Never);
         Ok(Some(Resolved { reference, evaluation }))
     }
 
@@ -989,7 +989,7 @@ impl values::Context for Columns {
         _variable: &Name,
         _fields: &[String],
     ) -> Result<Evaluation<()>, Infallible> {
-        Ok(Evaluation::unknown(INTEGER).with_error(false))
+        Ok(Evaluation::unknown(INTEGER).with_raises(Raises::Never))
     }
 }
 
