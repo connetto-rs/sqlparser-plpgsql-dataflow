@@ -70,8 +70,8 @@ type Filtered<'state, R, Handle> = (Cow<'state, State<R, Handle>>, bool);
 /// A name the body reaches as a variable resolves to
 /// [`Reference::Variable`], which a custom plan binds as a constant. The
 /// domain asks [`sqlparser_expr_eval::Context::reference`] and
-/// [`sqlparser_expr_eval::Context::may_plan_as_constant`] only for the names
-/// no variable answers, and keeps no guarantee about what it answers past the
+/// [`sqlparser_expr_eval::Context::planning`] only for the names no variable
+/// answers, and keeps no guarantee about what it answers past the
 /// expression reading it. The domain reads a `SELECT` reading no relation
 /// itself, and the rows any other query returns into its targets come from
 /// [`sqlparser_expr_eval::Context::query`], under the guarantees about those
@@ -1202,11 +1202,13 @@ impl<C: Context> eval::Context for Scope<'_, C> {
 
     /// PL/pgSQL binds every variable an embedded statement reads as a
     /// parameter, which a custom plan folds as a constant.
-    fn may_plan_as_constant(&self, reference: &Self::Reference) -> bool {
-        match reference {
-            Reference::Variable { .. } => true,
-            Reference::Outer(reference) => self.context.may_plan_as_constant(reference),
+    fn planning(&mut self, expression: &Expr) -> Result<eval::Planning, C::Error> {
+        if let Some(parts) = parts(expression)
+            && self.names.iter().flatten().any(|names| names.contains_key(&parts))
+        {
+            return Ok(eval::Planning::MaybeConstant);
         }
+        self.context.planning(expression)
     }
 }
 

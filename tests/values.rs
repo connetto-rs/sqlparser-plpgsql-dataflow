@@ -8,8 +8,8 @@ use sqlparser::{
     parser::Parser,
 };
 use sqlparser_expr_eval::{
-    Callee, CalleeKind, Evaluation, Guarantees, NullInput, NullResult, Outcomes, QueryEvaluation,
-    Raises, Resolved, Rows, Type, Volatility, builtin_type,
+    Callee, CalleeKind, Evaluation, Guarantees, NullInput, NullResult, Outcomes, Planning,
+    QueryEvaluation, Raises, Resolved, Rows, Type, Volatility, builtin_type,
     sql_values::postgres::{BuiltinType, PgValue},
 };
 use sqlparser_plpgsql::{
@@ -978,8 +978,13 @@ impl sqlparser_expr_eval::Context for Columns {
         Ok(Vec::new())
     }
 
-    fn may_plan_as_constant(&self, reference: &&'static str) -> bool {
-        self.0.contains(reference)
+    fn planning(&mut self, expression: &Expr) -> Result<Planning, Infallible> {
+        Ok(match expression {
+            Expr::Identifier(identifier) if self.0.contains(&identifier.value.as_str()) => {
+                Planning::MaybeConstant
+            }
+            _ => Planning::RunTime,
+        })
     }
 }
 
