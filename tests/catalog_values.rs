@@ -140,25 +140,31 @@ impl eval::Context for Schema {
     fn explicit_cast(
         &mut self,
         expression: &Expr,
-        _: &Type<u32>,
-    ) -> Result<Option<eval::Coercion<(), u32>>, Infallible> {
-        let Expr::Cast { data_type, .. } = expression else { return Ok(None) };
-        Ok(self.data_type(data_type).map(|target| {
-            let steps = if target == Type::Builtin(BuiltinType::Bigint) {
-                vec![eval::CoercionStep::Function(())]
-            } else {
-                vec![eval::CoercionStep::LiteralInput { type_name: target.clone() }]
-            };
-            eval::Coercion { target, steps }
-        }))
+        source: &Type<u32>,
+    ) -> Result<eval::CastResolution<(), u32>, Infallible> {
+        let Expr::Cast { data_type, .. } = expression else {
+            return Ok(eval::CastResolution::Unresolved);
+        };
+        let Some(target) = self.data_type(data_type) else {
+            return Ok(eval::CastResolution::Unresolved);
+        };
+        if target != Type::Builtin(BuiltinType::Bigint) {
+            let steps = vec![eval::CoercionStep::LiteralInput { type_name: target.clone() }];
+            return Ok(eval::CastResolution::Coercion(eval::Coercion { target, steps }));
+        }
+        if *source == Type::Builtin(BuiltinType::Boolean) {
+            return Ok(eval::CastResolution::Missing);
+        }
+        let steps = vec![eval::CoercionStep::Function(())];
+        Ok(eval::CastResolution::Coercion(eval::Coercion { target, steps }))
     }
 
     fn explicit_coercion(
         &mut self,
         _: &Type<u32>,
         target: &Type<u32>,
-    ) -> Result<Option<eval::Coercion<(), u32>>, Infallible> {
-        Ok(Some(eval::Coercion {
+    ) -> Result<eval::CastResolution<(), u32>, Infallible> {
+        Ok(eval::CastResolution::Coercion(eval::Coercion {
             target: target.clone(),
             steps: vec![eval::CoercionStep::Function(())],
         }))
@@ -333,6 +339,13 @@ fn explicit_cast_uses_catalog_conversion() {
     let result = parity("7::bigint");
     assert_eq!(result.constant(), Some(&PgValue::Integer(7)));
     assert_eq!(result.ty(), Some(&Type::Builtin(BuiltinType::Bigint)));
+}
+
+#[test]
+fn missing_explicit_cast_raises_cannot_coerce() {
+    let result = parity("true::bigint");
+    assert!(result.always_raises());
+    assert_eq!(result.raises(), Raises::Only(sqlstate::pg::CANNOT_COERCE));
 }
 
 #[test]
