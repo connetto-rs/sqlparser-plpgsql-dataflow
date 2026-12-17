@@ -19,9 +19,9 @@ use sqlparser::{
     dialect::PostgreSqlDialect,
 };
 use sqlparser_expr_eval::{
-    self as eval, Callee, CalleeKind, Evaluation, Guarantees, Interval, Outcomes,
-    PostgreSqlOptions, QueryEvaluation, Raises, Resolved, ScalarType, Subject, TextRules, Type,
-    Unlisted, evaluate, implied, sql_values::postgres as pg,
+    self as eval, Callee, CalleeKind, Evaluation, Guarantees, Interval, Outcomes, QueryEvaluation,
+    Raises, Resolved, ScalarType, Subject, TextRules, Type, Unlisted, evaluate, implied,
+    sql_values::postgres as pg,
 };
 use sqlparser_plpgsql::{
     embedded::{
@@ -191,7 +191,6 @@ pub struct Values<C: Context> {
     entries: BTreeMap<(usize, Vec<String>), Name>,
     /// What each variable and field may hold by its type alone.
     bases: BTreeMap<(usize, Vec<String>), Evaluation<C::Type>>,
-    options: PostgreSqlOptions,
 }
 
 /// The walk over one body with the [`Values`] domain, and what it left.
@@ -383,15 +382,7 @@ impl<C: Context> Values<C> {
                 }
             }
         }
-        Ok(Self {
-            context,
-            names,
-            declared,
-            assigned,
-            entries,
-            bases: BTreeMap::new(),
-            options: PostgreSqlOptions::default(),
-        })
+        Ok(Self { context, names, declared, assigned, entries, bases: BTreeMap::new() })
     }
 
     /// What `expression` evaluates to under `state`, its names resolved as
@@ -402,8 +393,7 @@ impl<C: Context> Values<C> {
         expression: &Expr,
         state: &State<C::Reference, C::Type>,
     ) -> Result<Evaluation<C::Type>, C::Error> {
-        let (mut scope, options) = self.scope(sites);
-        evaluate(expression, &PostgreSqlDialect {}, options, &mut scope, state)
+        evaluate(expression, &PostgreSqlDialect {}, &mut self.scope(sites), state)
     }
 
     /// The forward evaluation of the expression `query` selects, read at
@@ -468,12 +458,11 @@ impl<C: Context> Values<C> {
         Ok(self.condition(query, state)?.0.may_raise())
     }
 
-    /// The scope resolving names as at each of `sites`, and the dialect's
-    /// settings.
-    fn scope(&mut self, sites: [Option<Sql<'_>>; 2]) -> (Scope<'_, C>, &PostgreSqlOptions) {
-        let Self { context, names, bases, options, .. } = self;
+    /// The scope resolving names as at each of `sites`.
+    fn scope(&mut self, sites: [Option<Sql<'_>>; 2]) -> Scope<'_, C> {
+        let Self { context, names, bases, .. } = self;
         let names = sites.map(|site| site.and_then(|sql| names.get(&SiteKey::of(sql))));
-        (Scope { context, names, bases }, options)
+        Scope { context, names, bases }
     }
 
     /// What `name`, or its field at `fields`, may hold by its type alone.
@@ -664,10 +653,10 @@ impl<C: Context> Values<C> {
         inputs: &'state State<C::Reference, C::Type>,
     ) -> Result<Filtered<'state, C::Reference, C::Type>, C::Error> {
         let Some(filter) = &select.selection else { return Ok((Cow::Borrowed(inputs), false)) };
-        let (mut scope, options) = self.scope([site, None]);
+        let mut scope = self.scope([site, None]);
         let dialect = PostgreSqlDialect {};
-        let outcomes = evaluate(filter, &dialect, options, &mut scope, inputs)?.outcomes();
-        let kept = implied(filter, Outcomes::TRUE, &dialect, options, &mut scope, inputs)?;
+        let outcomes = evaluate(filter, &dialect, &mut scope, inputs)?.outcomes();
+        let kept = implied(filter, Outcomes::TRUE, &dialect, &mut scope, inputs)?;
         Ok((Cow::Owned(inputs.meet(&kept)), outcomes.falsity || outcomes.null))
     }
 
@@ -699,8 +688,7 @@ impl<C: Context> Values<C> {
     ) -> Result<bool, C::Error> {
         let Some(expressions) = case_values(values) else { return Ok(true) };
         let tested = embedded::expression(subject);
-        let (mut scope, options) =
-            self.scope([Some(Sql::Expression(subject)), Some(Sql::Expression(values))]);
+        let mut scope = self.scope([Some(Sql::Expression(subject)), Some(Sql::Expression(values))]);
         eval::may_raise_match(
             &tested,
             expressions,
@@ -708,7 +696,6 @@ impl<C: Context> Values<C> {
                 Context::case_comparison(&mut *scope.context, subject, values, position)
             },
             &PostgreSqlDialect {},
-            options,
             &mut scope,
             state,
         )
@@ -724,8 +711,7 @@ impl<C: Context> Values<C> {
     ) -> Result<State<C::Reference, C::Type>, C::Error> {
         let Some(expressions) = case_values(values) else { return Ok(state) };
         let tested = embedded::expression(subject);
-        let (mut scope, options) =
-            self.scope([Some(Sql::Expression(subject)), Some(Sql::Expression(values))]);
+        let mut scope = self.scope([Some(Sql::Expression(subject)), Some(Sql::Expression(values))]);
         eval::implied_match(
             &tested,
             expressions,
@@ -734,7 +720,6 @@ impl<C: Context> Values<C> {
             },
             outcomes,
             &PostgreSqlDialect {},
-            options,
             &mut scope,
             &state,
         )
@@ -869,9 +854,8 @@ impl<'body, C: Context> Domain<'body> for Values<C> {
                 return Ok((!narrowed.is_impossible()).then_some(narrowed));
             }
         };
-        let (mut scope, options) = self.scope(sites);
         let implied =
-            implied(&expression, outcomes, &PostgreSqlDialect {}, options, &mut scope, &state)?;
+            implied(&expression, outcomes, &PostgreSqlDialect {}, &mut self.scope(sites), &state)?;
         let mut narrowed = state.meet(&implied);
         narrowed
             .retain(|subject| matches!(subject, Subject::Reference(Reference::Variable { .. })));

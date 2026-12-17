@@ -316,14 +316,9 @@ fn parity(source: &str) -> Evaluation<u32> {
     .unwrap();
     let expression =
         Parser::new(&PostgreSqlDialect {}).try_with_sql(source).unwrap().parse_expr().unwrap();
-    let expected = eval::evaluate(
-        &expression,
-        &PostgreSqlDialect {},
-        &eval::PostgreSqlOptions::default(),
-        &mut Schema::new(),
-        &Guarantees::new(),
-    )
-    .unwrap();
+    let expected =
+        eval::evaluate(&expression, &PostgreSqlDialect {}, &mut Schema::new(), &Guarantees::new())
+            .unwrap();
     let actual = analysis.truth_under(Sql::Expression(query), &expression).unwrap().unwrap();
     assert_eq!(actual, expected, "{source}");
     actual
