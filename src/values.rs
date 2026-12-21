@@ -30,6 +30,7 @@ use sqlparser_plpgsql::{
     namespace::{self, Name, NameKind, Signature, Sql},
 };
 use sqlparser_walk::walk_expressions;
+use sqlstate::SqlState;
 
 use crate::{
     Catalog, Domain, Ending, Error, Escape, Flow, Found, Output, Part, Return, Rows, Source, Step,
@@ -1086,6 +1087,10 @@ impl<C: Context> eval::Context for Scope<'_, C> {
         root: &Expr,
     ) -> Result<Option<eval::Coercion<Self::Cast, Self::Type>>, Self::Error> {
         self.context.root_conversion(root)
+    }
+
+    fn parse_refusal(&mut self, expression: &Expr) -> Result<Option<SqlState>, Self::Error> {
+        self.context.parse_refusal(expression)
     }
 
     fn operator_coercions(
