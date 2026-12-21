@@ -1605,3 +1605,49 @@ fn a_row_inequality_reads_the_fields_the_context_resolves() {
     let NodeKind::If(choice) = &block.statements[0].kind else { panic!("an IF") };
     assert!(!analysis.reached(Sql::Expression(returned(&choice.branches[0].statements[0]))));
 }
+
+/// A catalog with no `integer = boolean` operator, so PostgreSQL refuses
+/// `n = true` while it parses.
+struct NoIntegerBooleanEquality;
+
+impl sqlparser_expr_eval::Context for NoIntegerBooleanEquality {
+    type Reference = ();
+    type Error = Infallible;
+    type Type = ();
+    type Operator = Infallible;
+    type Function = Infallible;
+    type Cast = Infallible;
+    type OperatorFamily = Infallible;
+
+    fn reference(&mut self, _expression: &Expr) -> Result<Option<Resolved<(), ()>>, Infallible> {
+        Ok(None)
+    }
+
+    fn callees(&mut self, _call: &Function) -> Result<Vec<Callee<()>>, Infallible> {
+        Ok(Vec::new())
+    }
+
+    fn parse_refusal(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<sqlstate::SqlState>, Infallible> {
+        Ok((expression.to_string() == "n = true").then_some(sqlstate::pg::UNDEFINED_FUNCTION))
+    }
+}
+
+impl values::Context for NoIntegerBooleanEquality {}
+
+#[test]
+fn a_condition_refused_while_parsing_always_raises() {
+    // PostgreSQL raises 42883 on every call, whatever `TRUE OR` decides.
+    let block =
+        embedded_sql("BEGIN IF TRUE OR n = TRUE THEN RETURN 'then'; END IF; RETURN 'else'; END")
+            .unwrap();
+    let mut analysis = analysis(&block, &["n"], NoIntegerBooleanEquality);
+    let evaluation = analysis
+        .condition(if_condition(&block.statements[0]))
+        .unwrap()
+        .expect("a path reaches the condition");
+    assert_eq!(evaluation.outcomes(), Outcomes::NONE);
+    assert_eq!(evaluation.raises(), Raises::Only(sqlstate::pg::UNDEFINED_FUNCTION));
+}
